@@ -1,0 +1,34 @@
+-- Used by HLS (see hie.yaml): the same as cabal.project, but with GHC 9.14.1,
+-- because HLS does not support GHC 10 yet. Keep the two files in sync.
+
+packages:
+  .
+  ./talos-aeson
+
+with-compiler: ghc-9.14.1
+
+package talos
+  -- HLS only: the SIMD primops in backends/*-simd need GHC 10, so use backends/*-swar.
+  flags: -simd
+  optimization: 2
+
+package talos-aeson
+  optimization: 2
+
+-- GHC 10.0.1-rc1 ships base-4.23 / template-haskell-2.25; allow Hackage packages
+-- (aeson and its transitive dependencies for the benchmark suite) to build cleanly.
+allow-newer: *
+
+-- HLS only: talos and talos-aeson require GHC 10 boot packages (base >= 4.23,
+-- ghc-prim >= 0.14, template-haskell >= 2.25), so relax lower bounds for 9.14.1.
+allow-older: *
+
+-- hashable-1.5.1.0 & json-syntax-0.3.0.2 import GHC.Num.BigNat/Integer/Natural
+-- without listing ghc-bignum when GHC >= 10 splits those re-exports from base.
+package hashable
+  ghc-options: -package ghc-bignum
+  haddock-options: --optghc=-package --optghc=ghc-bignum
+
+package json-syntax
+  ghc-options: -package ghc-bignum
+  haddock-options: --optghc=-package --optghc=ghc-bignum

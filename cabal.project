@@ -1,0 +1,25 @@
+packages:
+  .
+  ./talos-aeson
+
+with-compiler: ghc-10.0.1-rc1
+
+package talos
+  optimization: 2
+
+package talos-aeson
+  optimization: 2
+
+-- GHC 10.0.1-rc1 ships base-4.23 / template-haskell-2.25; allow Hackage packages
+-- (aeson and its transitive dependencies for the benchmark suite) to build cleanly.
+allow-newer: *
+
+-- hashable-1.5.1.0 & json-syntax-0.3.0.2 import GHC.Num.BigNat/Integer/Natural
+-- without listing ghc-bignum when GHC >= 10 splits those re-exports from base.
+package hashable
+  ghc-options: -package ghc-bignum
+  haddock-options: --optghc=-package --optghc=ghc-bignum
+
+package json-syntax
+  ghc-options: -package ghc-bignum
+  haddock-options: --optghc=-package --optghc=ghc-bignum

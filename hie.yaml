@@ -1,0 +1,5 @@
+# HLS has no GHC 10 support yet, so the editor uses GHC 9.14.1 through
+# cabal.project.hls. `cabal build` still uses cabal.project (GHC 10.0.1-rc1).
+cradle:
+  cabal:
+    cabalProject: cabal.project.hls

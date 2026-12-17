@@ -1,0 +1,35 @@
+direction,workload,implementation,mb_s
+Decode,"twitter.json\npartial_tweets (631 KB)","aeson",247.6
+Decode,"twitter.json\npartial_tweets (631 KB)","json-stream",391.4
+Decode,"twitter.json\npartial_tweets (631 KB)","json-syntax",738.6
+Decode,"twitter.json\npartial_tweets (631 KB)","talos (Generically)",1187.8
+Decode,"twitter.json\npartial_tweets (631 KB)","talos (SIMD / TH)",1259.1
+Decode,"twitter.json\ntop_tweet query (631 KB)","aeson",243.8
+Decode,"twitter.json\ntop_tweet query (631 KB)","json-stream",416.5
+Decode,"twitter.json\ntop_tweet query (631 KB)","talos (Streaming fold)",1271.8
+Decode,"kostya 50k coords\n150k Doubles (3.4 MB)","aeson",37.6
+Decode,"kostya 50k coords\n150k Doubles (3.4 MB)","json-stream",50.0
+Decode,"kostya 50k coords\n150k Doubles (3.4 MB)","json-syntax",87.9
+Decode,"kostya 50k coords\n150k Doubles (3.4 MB)","talos (Generically)",279.6
+Decode,"kostya 50k coords\n150k Doubles (3.4 MB)","talos (SIMD / TH)",437.7
+Decode,"kostya 50k coords\n150k Doubles (3.4 MB)","talos (Streaming fold)",614.6
+Decode,"citm_catalog.json\n3,937 perfs (1.73 MB)","aeson",319.0
+Decode,"citm_catalog.json\n3,937 perfs (1.73 MB)","json-stream",470.4
+Decode,"citm_catalog.json\n3,937 perfs (1.73 MB)","json-syntax",1110.0
+Decode,"citm_catalog.json\n3,937 perfs (1.73 MB)","talos (SIMD / TH)",2562.7
+Encode,"10k strings\n90% clean / 10% esc (1.1 MB)","aeson",1180.9
+Encode,"10k strings\n90% clean / 10% esc (1.1 MB)","json-syntax",1001.9
+Encode,"10k strings\n90% clean / 10% esc (1.1 MB)","jsonifier",1278.7
+Encode,"10k strings\n90% clean / 10% esc (1.1 MB)","talos (SIMD / TH)",4239.5
+Encode,"twitter.json\npartial_tweets (51 KB)","aeson",1000.2
+Encode,"twitter.json\npartial_tweets (51 KB)","json-syntax",884.9
+Encode,"twitter.json\npartial_tweets (51 KB)","jsonifier",1082.9
+Encode,"twitter.json\npartial_tweets (51 KB)","talos (Generically)",1465.8
+Encode,"twitter.json\npartial_tweets (51 KB)","talos (SIMD / TH)",2765.2
+Encode,"citm_catalog.json\n3,937 perfs (21 KB)","aeson",660.6
+Encode,"citm_catalog.json\n3,937 perfs (21 KB)","jsonifier",1248.3
+Encode,"citm_catalog.json\n3,937 perfs (21 KB)","talos (SIMD / TH)",1408.1
+Encode,"kostya 50k coords\n150k Doubles (1.7 MB)","aeson",42.2
+Encode,"kostya 50k coords\n150k Doubles (1.7 MB)","jsonifier",106.6
+Encode,"kostya 50k coords\n150k Doubles (1.7 MB)","talos (Generically)",198.2
+Encode,"kostya 50k coords\n150k Doubles (1.7 MB)","talos (SIMD / TH)",292.2
