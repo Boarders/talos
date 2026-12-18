@@ -6,29 +6,29 @@ description:
   A pure Haskell (zero-FFI by default) JSON parser and encoder modeled on
   @simdjson@'s two-stage On-Demand architecture using GHC 10's native 128-bit
   SIMD primops.
-  .
+
   == QuickStart
-  .
+
   @
   {-# LANGUAGE DeriveGeneric, DerivingStrategies, DerivingVia, OverloadedStrings #-}
-  .
+
   import Data.Int (Int64)
   import Data.Talos
   import Data.Text (Text)
   import GHC.Generics (Generic, Generically(..))
-  .
+
   data Event
     = Ping
     | Move { x :: !Int64, y :: !Int64, label :: !(Maybe Text) }
     deriving stock (Show, Eq, Generic)
     deriving (FromJson, ToJson) via (Generically Event)
-  .
+
   main :: IO ()
   main = do
     let bytes = encode (Move 10 25 (Just "player-1"))
     print (decode \@Event bytes)
   @
-  .
+
   For benchmarks, streaming folds (@Data.Talos.Fold@), single-pass
   @ObjectQuery@, effectful @DecoderT@, @QualifiedDo@ encoding, diagnostics,
   and SIMD backend flags (@-f-simd@, @-f+c-simd@), see the full README on

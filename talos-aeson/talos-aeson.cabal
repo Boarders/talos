@@ -6,8 +6,9 @@ description:
   Zero-orphan interoperability bridge between @talos@ and @aeson@: @DerivingVia@
   adapters (@ViaTalos@, @ViaAeson@), O(1) @Encoding@ bridges (@toAesonEncoding@,
   @fromAesonEncoding@), direct SIMD @Aeson.Value@ decoding (@decodeAesonValue@,
-  @eitherDecodeAeson@), and lossless @JsonValue@ <-> @Aeson.Value@ conversions.
-  .
+  @eitherDecodeAeson@), and lossless conversions between @JsonValue@ and
+  @Aeson.Value@.
+
   See <https://github.com/boarders/talos> for full documentation and benchmarks.
 category:      JSON, Parsing
 license:       0BSD
