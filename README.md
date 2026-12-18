@@ -1,5 +1,9 @@
 # talos
 
+[![CI](https://github.com/Boarders/talos/actions/workflows/ci.yml/badge.svg)](https://github.com/Boarders/talos/actions/workflows/ci.yml)
+[![Hackage](https://img.shields.io/hackage/v/talos.svg)](https://hackage.haskell.org/package/talos)
+[![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
+
 A pure Haskell, zero-FFI* JSON parser and encoder modeled on [`simdjson`](https://github.com/simdjson/simdjson)'s two-stage On-Demand architecture, built using **GHC 10's support for native 128-bit SIMD primops**. It has the following features:
 
 - **Zero FFI, zero C/C++ toolchain**: compiles directly to AArch64 NEON / x86_64 SIMD through GHC 10 and above's native code generator.
