@@ -3,11 +3,12 @@ name:          talos-aeson
 version:       0.1.0.0
 synopsis:      Zero-orphan interoperability bridge between talos and aeson
 description:
-  Provides zero-cost @Encoding@ bridges (@toAesonEncoding@, @fromAesonEncoding@),
-  @DerivingVia@ adapters (@ViaAeson@, @ViaTalos@), a direct SIMD-accelerated
-  @Aeson.Value@ On-Demand decoder (@decodeAesonValue@, @eitherDecodeAeson@),
-  and bidirectional @JsonValue@ <-> @Aeson.Value@ conversions with zero orphan
-  instances.
+  Zero-orphan interoperability bridge between @talos@ and @aeson@: @DerivingVia@
+  adapters (@ViaTalos@, @ViaAeson@), O(1) @Encoding@ bridges (@toAesonEncoding@,
+  @fromAesonEncoding@), direct SIMD @Aeson.Value@ decoding (@decodeAesonValue@,
+  @eitherDecodeAeson@), and lossless @JsonValue@ <-> @Aeson.Value@ conversions.
+  .
+  See <https://github.com/boarders/talos> for full documentation and benchmarks.
 category:      JSON, Parsing
 license:       0BSD
 license-file:  LICENSE
