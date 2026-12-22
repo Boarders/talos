@@ -34,6 +34,8 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.IORef (newIORef, readIORef)
 import Data.Int (Int64)
 import Data.Talos
+import qualified Data.Talos.Ndjson as NDJ
+import Data.Talos.Internal.Scan (ScanBackend(..), indexBufferWith, indexNdjsonBufferWith, newNdjsonWorkspace, newScanWorkspace)
 import Data.List (maximumBy)
 import Data.Ord (comparing)
 import qualified Data.Text as T
@@ -392,4 +394,88 @@ main = do
   printf "=== 8. ENCODE 10k strings (%d bytes output, 90%% clean / 10%% escaped+UTF-8) ===\n" sEncLen
   ea8 <- bench "aeson (encode [Text], strict BS)"               (BS.length sEncAe) 40 strCorpus (pure . LBS.toStrict . Aeson.encode)
   ej8 <- bench "talos (encode [Text], 128-bit SIMD)"        sEncLen            40 strCorpus (pure . encode)
-  printf "  -> Encode speedup vs aeson: SIMD Text = %.2fx\n" (ej8 / ea8)
+  printf "  -> Encode speedup vs aeson: SIMD Text = %.2fx\n\n" (ej8 / ea8)
+
+  ------------------------------------------------------------------------------
+  -- Workload 9: Selective NDJSON (50,000 Jetstream-shaped events, ~20 MB)
+  -- Compares strict foldManyWith + ObjectQuery vs Data.Talos.Ndjson early-exit
+  ------------------------------------------------------------------------------
+  let !ndjsonBS = LBS.toStrict . BSB.toLazyByteString $ mconcat
+        [ let (kind, op, coll, hasReply) = case i `mod` 10 of
+                0 -> ("commit"   :: BS.ByteString, "create" :: BS.ByteString, "app.bsky.feed.post" :: BS.ByteString, True)
+                1 -> ("commit",   "create", "app.bsky.feed.post", False)
+                2 -> ("commit",   "create", "app.bsky.feed.like", False)
+                3 -> ("commit",   "create", "app.bsky.feed.like", False)
+                4 -> ("commit",   "create", "app.bsky.feed.like", False)
+                5 -> ("commit",   "delete", "app.bsky.feed.post", False)
+                6 -> ("commit",   "create", "app.bsky.graph.follow", False)
+                7 -> ("identity", "", "", False)
+                8 -> ("account",  "", "", False)
+                _ -> ("commit",   "create", "app.bsky.feed.repost", False)
+              replyFld = if hasReply
+                then ",\"reply\":{\"parent\":{\"cid\":\"bafyreiparent\",\"uri\":\"at://did:plc:p/app.bsky.feed.post/1\"},\"root\":{\"cid\":\"bafyreiroot\",\"uri\":\"at://did:plc:r/app.bsky.feed.post/0\"}}"
+                else ""
+              commitFld = if kind == "commit"
+                then ",\"commit\":{\"rev\":\"3l2abcdef1234\",\"operation\":\"" <> BSB.byteString op
+                     <> "\",\"collection\":\"" <> BSB.byteString coll
+                     <> "\",\"rkey\":\"3l2rkey" <> BSB.intDec i
+                     <> "\",\"record\":{\"$type\":\"" <> BSB.byteString coll
+                     <> "\",\"createdAt\":\"2026-12-22T12:00:00.000Z\""
+                     <> replyFld
+                     <> ",\"langs\":[\"en\"],\"text\":\"Sample Jetstream post payload text with enough bytes to simulate realistic social posts and trailing unused fields #"
+                     <> BSB.intDec i <> "\",\"facets\":[{\"index\":{\"byteStart\":0,\"byteEnd\":12},\"features\":[{\"$type\":\"app.bsky.richtext.facet#tag\",\"tag\":\"haskell\"}]}]},\"cid\":\"bafyreicontentid0123456789\"}"
+                else ",\"identity\":{\"did\":\"did:plc:user" <> BSB.intDec i <> "\",\"handle\":\"user" <> BSB.intDec i <> ".bsky.social\",\"seq\":" <> BSB.intDec i <> "}"
+          in "{\"did\":\"did:plc:user" <> BSB.intDec i <> "\",\"time_us\":1734868800000000,\"kind\":\""
+             <> BSB.byteString kind <> "\"" <> commitFld <> "}\n"
+        | i <- [0 .. 49999 :: Int]
+        ]
+      !ndLen = BS.length ndjsonBS
+      !ndPB  = fromByteString ndjsonBS
+  ndParser <- newParserWithBackend SimdBackend ndLen
+  ndScanWs <- newScanWorkspace ndLen
+  ndWs     <- newNdjsonWorkspace ndLen
+  let !strictQ = runObjectQuery $
+        (,,,)
+          <$> field @T.Text "kind"
+          <*> fieldOptPath @T.Text ["commit", "operation"]
+          <*> fieldOptPath @T.Text ["commit", "collection"]
+          <*> fieldOptPath @T.Text ["commit", "record", "reply", "parent", "uri"]
+      !ndjQ = NDJ.compileNdjsonQuery $
+        NDJ.whenFieldEq "kind" "commit"
+          *> NDJ.nested "commit"
+               ( NDJ.whenFieldEq "operation" "create"
+              *> NDJ.whenFieldEq "collection" "app.bsky.feed.post"
+              *> NDJ.matchPath @T.Text ["record", "reply", "parent", "uri"]
+               )
+  rStrict <- mustRight "ndjson strict" =<<
+    foldManyWith ndParser ndPB strictQ
+      (\ !n (k, op, co, rep) ->
+        pure $! if k == "commit" && op == Just "create" && co == Just "app.bsky.feed.post" && rep /= Nothing
+                  then n + 1 else n)
+      (0 :: Int)
+  rFast <- mustRight "ndjson fast" =<<
+    NDJ.foldNdjsonQueryWith ndWs ndPB ndjQ (\ !n _ -> pure (n + 1)) (0 :: Int)
+  when (rStrict /= rFast || rFast /= 5000) $ do
+    printf "NDJSON MISMATCH: strict=%d fast=%d\n" rStrict rFast
+    exitFailure
+  printf "=== 9. NDJSON selective filter+extract (50k events, %d bytes, 10%% match rate) ===\n" ndLen
+  _     <- bench "Stage 1 only: indexBuffer (regular)"         ndLen 15 ndPB (\pb -> mustRight "s1" =<< indexBufferWith SimdBackend ndScanWs pb)
+  _     <- bench "Stage 1 only: indexNdjsonBuffer (+docStarts)" ndLen 15 ndPB (\pb -> mustRight "s1n" =<< indexNdjsonBufferWith SimdBackend ndWs pb)
+  ndOld <- bench "talos strict (foldManyWith + ObjectQuery)"   ndLen 10 ndPB (\pb -> mustRight "ndOld" =<<
+    foldManyWith ndParser pb strictQ
+      (\ !n (k, op, co, rep) ->
+        pure $! if k == "commit" && op == Just "create" && co == Just "app.bsky.feed.post" && rep /= Nothing
+                  then n + 1 else n)
+      (0 :: Int))
+  let !ndChunks = map fromByteString (NDJ.splitNdjsonChunks (1024 * 1024) ndjsonBS)
+  ndChunkWs <- newNdjsonWorkspace (1024 * 1024)
+  ndNew <- bench "talos Ndjson (NdjsonIndex + NdjsonQuery)"    ndLen 15 ndPB (\pb -> mustRight "ndNew" =<<
+    NDJ.foldNdjsonQueryWith ndWs pb ndjQ (\ !n _ -> pure (n + 1)) (0 :: Int))
+  ndChk <- bench "talos Ndjson (1 MiB L2-chunked + NdjsonQuery)" ndLen 15 ndChunks (\pbs ->
+    let go !acc [] = pure acc
+        go !acc (c:cs) = do
+          !acc' <- mustRight "ndChk" =<< NDJ.foldNdjsonQueryWith ndChunkWs c ndjQ (\ !n _ -> pure (n + 1)) acc
+          go acc' cs
+    in go (0 :: Int) pbs)
+  printf "  -> End-to-end NDJSON speedup (Ndjson vs strict foldMany): monolithic = %.2fx | 1 MiB L2-chunked = %.2fx\n"
+    (ndNew / ndOld) (ndChk / ndOld)

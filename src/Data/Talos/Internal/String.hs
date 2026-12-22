@@ -14,6 +14,7 @@
 module Data.Talos.Internal.String
   ( scanStringEnd#
   , decodeStringAt#
+  , decodeStringEq#
   , eqRawSliceAddr#
   , eqRawSliceByteArray#
   ) where
@@ -59,6 +60,29 @@ decodeStringAt# bs quoteOff =
               else case unescapeIntoText bs start end of
                      Left e  -> (# e | #)
                      Right t -> (# | t #)
+
+-- | Compare a JSON string starting at byte offset @quoteOff@ (which must be '"')
+-- against a target UTF-8 byte sequence @(patBa, patLen)@.
+--
+-- Fast path (no backslash escapes): O(1) length check + 'eqRawSliceByteArray#'
+-- with zero heap allocation. Slow path (contains '\\'): validates and unescapes
+-- via 'decodeStringAt#' before comparing the resulting UTF-8 bytes.
+{-# INLINE decodeStringEq# #-}
+decodeStringEq# :: ByteArray# -> Int# -> ByteArray# -> Int# -> (# JsonError | Bool #)
+decodeStringEq# bs quoteOff patBa patLen =
+  let !b = word2Int# (word8ToWord# (indexWord8Array# bs quoteOff))
+  in if isTrue# (b /=# 0x22#)
+       then (# ExpectedChar '"' (I# quoteOff) | #)
+       else
+         let !start = quoteOff +# 1#
+             !(# end, hasEsc #) = scanStringEnd# bs start
+             !len = end -# start
+         in if isTrue# (hasEsc ==# 0#)
+              then (# | eqRawSliceByteArray# bs start len patBa patLen #)
+              else case decodeStringAt# bs quoteOff of
+                     (# e | #) -> (# e | #)
+                     (# | TI.Text (TA.ByteArray tBa) (I# tOff) (I# tLen) #) ->
+                       (# | eqRawSliceByteArray# tBa tOff tLen patBa patLen #)
 
 -- | Unescape RFC 8259 string contents @[start .. end)@ directly into a freshly
 -- allocated UTF-8 'ByteArray#'. Unescaping can never expand UTF-8 byte length,

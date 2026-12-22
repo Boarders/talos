@@ -14,22 +14,29 @@
 --     and benchmarking.
 module Data.Talos.Internal.Scan
   ( StructuralIndex(..)
+  , NdjsonIndex(..)
   , ScanBackend(..)
   , ScanWorkspace
+  , NdjsonWorkspace
   , simdAvailable
   , defaultBackend
   , newScanWorkspace
   , indexBufferWith
   , indexBuffer
   , readStructuralOffset
+  , newNdjsonWorkspace
+  , indexNdjsonBufferWith
+  , indexNdjsonBuffer
+  , readDocStart
+  , docTokenRange
   ) where
 
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Talos.Error (ScanError(..))
 import Data.Talos.Internal.Buffer (PaddedBuffer(..))
-import Data.Talos.Internal.Scan.BitLogic (StructuralIndex(..))
-import Data.Talos.Internal.Scan.Simd (simdAvailable, scanSimdInto)
-import Data.Talos.Internal.Scan.Swar (scanSwarInto)
+import Data.Talos.Internal.Scan.BitLogic (StructuralIndex(..), NdjsonIndex(..), DocBuf(..))
+import Data.Talos.Internal.Scan.Simd (simdAvailable, scanSimdInto, scanNdjsonSimdInto)
+import Data.Talos.Internal.Scan.Swar (scanSwarInto, scanNdjsonSwarInto)
 import Data.Word (Word32)
 import GHC.Exts
 import GHC.IO (IO(..), unsafeDupablePerformIO)
@@ -110,3 +117,108 @@ indexBuffer backend pb@(PaddedBuffer _ _ padded)
 {-# INLINE readStructuralOffset #-}
 readStructuralOffset :: StructuralIndex -> Int -> Word32
 readStructuralOffset (StructuralIndex ba _) (I# i#) = W32# (indexWord32Array# ba i#)
+
+--------------------------------------------------------------------------------
+-- Stage-1 NDJSON workspace & indexing (structural offsets + per-line doc starts)
+--------------------------------------------------------------------------------
+
+data NdjsonScratch = NdjsonScratch
+  !Int !(MutableByteArray# RealWorld)  -- structural offsets Word32# buffer
+  !DocBuf                              -- growable doc starts Word32# buffer
+
+allocNdjsonScratch :: Int -> Int -> IO NdjsonScratch
+allocNdjsonScratch tokCap docCap = IO $ \s0 ->
+  let !(I# tokBytes#) = tokCap * 4
+      !(I# docBytes#) = docCap * 4
+  in case newByteArray# tokBytes# s0 of
+       (# s1, tokMba #) ->
+         case newByteArray# docBytes# s1 of
+           (# s2, docMba #) -> (# s2, NdjsonScratch tokCap tokMba (DocBuf docCap docMba) #)
+
+-- | Compact initial @docStarts@ capacity in 'Word32' entries (~1/16th of byte
+-- length + 64, 8x smaller than worst-case @padded / 2@). Real-world NDJSON
+-- (avg line >= 16 bytes) fits without ever growing; denser tiny-line inputs
+-- grow automatically on demand.
+compactDocCap :: Int -> Int
+compactDocCap padded = max 256 ((padded `div` 16) + 64)
+
+-- | Reusable scratch buffers for Stage-1 NDJSON structural + doc-start indexing.
+-- Holds both the structural token offset array and the growable per-line
+-- doc-start array so repeated chunks allocate zero index memory. Not
+-- thread-safe; allocate one per worker thread.
+newtype NdjsonWorkspace = NdjsonWorkspace (IORef NdjsonScratch)
+
+-- | Create a reusable NDJSON scan workspace pre-sized for chunks up to
+-- @initialBytes@ bytes.
+newNdjsonWorkspace :: Int -> IO NdjsonWorkspace
+newNdjsonWorkspace initialBytes = do
+  let !tokCap = max 256 (initialBytes + 256)
+      !docCap = compactDocCap initialBytes
+  buf <- allocNdjsonScratch tokCap docCap
+  NdjsonWorkspace <$> newIORef buf
+
+-- | Run Stage-1 NDJSON structural + per-line doc-start indexing into a reusable
+-- 'NdjsonWorkspace' (grows automatically if needed).
+--
+-- Note: the returned 'NdjsonIndex' shares the workspace's backing arrays, so
+-- consume it before reusing the workspace on the next chunk.
+indexNdjsonBufferWith
+  :: ScanBackend
+  -> NdjsonWorkspace
+  -> PaddedBuffer
+  -> IO (Either ScanError NdjsonIndex)
+indexNdjsonBufferWith backend (NdjsonWorkspace ref) pb@(PaddedBuffer _ _ padded)
+  | padded > maxScanBufferBytes = pure (Left InputTooLarge)
+  | otherwise = do
+      let !neededTok = padded + 256
+          !neededDoc = compactDocCap padded
+      sb@(NdjsonScratch tokCap _ (DocBuf docCap _)) <- readIORef ref
+      NdjsonScratch curTokCap tokMba db0 <-
+        if tokCap >= neededTok && docCap >= neededDoc
+          then pure sb
+          else do
+            let !newTokCap = max neededTok (tokCap * 2)
+                !newDocCap = max neededDoc (docCap * 2)
+            sb' <- allocNdjsonScratch newTokCap newDocCap
+            writeIORef ref sb'
+            pure sb'
+      eRes <- case backend of
+        SimdBackend -> scanNdjsonSimdInto pb tokMba db0
+        SwarBackend -> scanNdjsonSwarInto pb tokMba db0
+      case eRes of
+        Left err -> pure (Left err)
+        Right (ni, db'@(DocBuf newCap _)) -> do
+          let !(DocBuf oldCap _) = db0
+          if newCap /= oldCap
+            then writeIORef ref (NdjsonScratch curTokCap tokMba db')
+            else pure ()
+          pure (Right ni)
+
+-- | Pure, self-contained Stage-1 NDJSON indexing (allocates fresh immutable
+-- structural and per-line doc-start arrays).
+indexNdjsonBuffer :: ScanBackend -> PaddedBuffer -> Either ScanError NdjsonIndex
+indexNdjsonBuffer backend pb@(PaddedBuffer _ _ padded)
+  | padded > maxScanBufferBytes = Left InputTooLarge
+  | otherwise = unsafeDupablePerformIO $ do
+      let !tokCap = padded + 256
+          !docCap = compactDocCap padded
+      NdjsonScratch _ tokMba db0 <- allocNdjsonScratch tokCap docCap
+      eRes <- case backend of
+        SimdBackend -> scanNdjsonSimdInto pb tokMba db0
+        SwarBackend -> scanNdjsonSwarInto pb tokMba db0
+      pure (fmap fst eRes)
+
+-- | Read the starting structural token index of document @k@ (valid for
+-- @0 <= k <= niDocCount@; @k == niDocCount@ yields the sentinel @siCount@).
+{-# INLINE readDocStart #-}
+readDocStart :: NdjsonIndex -> Int -> Word32
+readDocStart (NdjsonIndex _ docBa _) (I# k#) = W32# (indexWord32Array# docBa k#)
+
+-- | Half-open structural token index range @(startTok, endTok)@ owned by
+-- document @k@ (for @0 <= k < niDocCount@).
+{-# INLINE docTokenRange #-}
+docTokenRange :: NdjsonIndex -> Int -> (Int, Int)
+docTokenRange (NdjsonIndex _ docBa _) (I# k#) =
+  let !s# = word2Int# (word32ToWord# (indexWord32Array# docBa k#))
+      !e# = word2Int# (word32ToWord# (indexWord32Array# docBa (k# +# 1#)))
+  in (I# s#, I# e#)

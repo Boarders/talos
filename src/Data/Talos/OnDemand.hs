@@ -68,6 +68,9 @@ module Data.Talos.OnDemand
   , decodeNull
   , decodeText
   , decodeTextCopy
+  , decodeStringEq
+  , decodeStringEqUtf8
+  , decodeStringEqShort
   , decodeNullable
     -- * Streaming container combinators
   , withArrayFold
@@ -99,7 +102,7 @@ import Data.Talos.Internal.Number
   )
 import Data.Talos.Internal.Scan (StructuralIndex(..))
 import Data.Talos.Internal.String
-  ( decodeStringAt#, eqRawSliceAddr#, eqRawSliceByteArray#, scanStringEnd# )
+  ( decodeStringAt#, decodeStringEq#, eqRawSliceAddr#, eqRawSliceByteArray#, scanStringEnd# )
 import Data.Talos.Options (RawJson(..))
 import qualified Data.Scientific as Sci
 import qualified Data.Set as Set
@@ -505,6 +508,43 @@ decodeText = Decoder $ \bs idxs n _ _ i ->
 {-# INLINE decodeTextCopy #-}
 decodeTextCopy :: Decoder T.Text
 decodeTextCopy = T.copy <$> decodeText
+
+-- | Compare the current JSON string value against a pre-encoded UTF-8
+-- 'SBSI.ShortByteString' without allocating a 'T.Text' on the unescaped fast
+-- path. Falls back to RFC 8259 unescaping (and validates escapes) when the
+-- JSON string contains a backslash.
+{-# INLINE decodeStringEqShort #-}
+decodeStringEqShort :: SBSI.ShortByteString -> Decoder Bool
+decodeStringEqShort (SBSI.SBS patBa#) =
+  let !patLen# = sizeofByteArray# patBa#
+  in Decoder $ \bs idxs n _ _ i ->
+       if isTrue# (i >=# n)
+         then (# UnexpectedEOF | #)
+         else
+           let !off = tokOff# idxs i
+           in case decodeStringEq# bs off patBa# patLen# of
+                (# e | #) -> (# e | #)
+                (# | eq #) -> (# | (# i +# 1#, eq #) #)
+
+-- | Compare the current JSON string value against a 'T.Text' target without
+-- allocating a 'T.Text' per call on the unescaped fast path. Bind
+-- @let !isCommit = decodeStringEq "commit"@ outside loops so UTF-8 encoding
+-- happens once.
+--
+-- >>> decodeStream adjunction (atField "lodge" (atField "curtains" (decodeStringEq "red")))
+-- Right True
+{-# INLINE decodeStringEq #-}
+decodeStringEq :: T.Text -> Decoder Bool
+decodeStringEq target =
+  let !patSbs = SBSI.toShort (TE.encodeUtf8 target)
+  in decodeStringEqShort patSbs
+
+-- | Raw pre-encoded UTF-8 'BS.ByteString' variant of 'decodeStringEq'.
+{-# INLINE decodeStringEqUtf8 #-}
+decodeStringEqUtf8 :: BS.ByteString -> Decoder Bool
+decodeStringEqUtf8 target =
+  let !patSbs = SBSI.toShort target
+  in decodeStringEqShort patSbs
 
 -- | Decode an RFC 8259 signed 64-bit integer.
 --

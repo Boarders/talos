@@ -23,6 +23,7 @@ A pure Haskell, zero-FFI* JSON parser and encoder modeled on [`simdjson`](https:
 - [Streaming Folds & Declarative Queries](#streaming-folds--declarative-queries)
   - [Single-Pass Streaming Folds (`Data.Talos.Fold`)](#single-pass-streaming-folds-datatalosfold)
   - [Applicative `ObjectQuery` (`Data.Talos.Query`)](#applicative-objectquery-datatalosquery)
+  - [Fast Line-Delimited NDJSON (`Data.Talos.Ndjson`)](#fast-line-delimited-ndjson-datatalosndjson)
   - [Effectful Decoding (`Data.Talos.Trans`)](#effectful-decoding-datatalostrans--decodert-objectqueryt--foldm)
   - [Manual Encoding (`Fields` / `Elems` & `QualifiedDo`)](#manual-encoding-fields--elems--qualifieddo)
   - [Batteries-Included Import (`Data.Talos.Prelude`)](#batteries-included-import-datatalosprelude)
@@ -267,6 +268,30 @@ flatTweetDecoder = runObjectQuery $
 ```
 
 Calling `runObjectQuery` compiles all requested paths **once** into a merged prefix trie (so, in the above, `nested "user"` and `fieldPath ["user", ...]` share the same trie node). This means `"user"` is entered only once per tweet, every unrequested field (`"meta"`, `"lang"`, `"followers"`) is skipped without allocation, and matched fields are collected directly without building an intermediate `Map` or AST. Optional queries (`fieldOpt`, `fieldDefault`, `fieldOptPath`, `fieldDefaultPath`) gracefully yield `Nothing` or the fallback default when a leaf or enclosing optional object is absent or `null`.
+
+### Fast Line-Delimited NDJSON (`Data.Talos.Ndjson`)
+
+For newline-delimited streams where each line holds a JSON object and most lines are often intended to be filtered out (logs, event firehoses etc.), `Data.Talos.Ndjson` provides an opt-in fast path. Stage 1 records per-line document boundaries (`NdjsonIndex`) directly inside the structural scan, and `NdjsonQuery` short-circuits on failing predicates (`whenFieldEq`, `whenPathEq`, `whenFieldWith`, `whenFieldPresent`, `matchPath`) or once all requested fields are found:
+
+```haskell
+import qualified Data.Talos.Ndjson as NDJ
+
+-- Extract memos from open Blue Rose reports, skipping other lines and trailing fields:
+lodgeNoteQuery :: NDJ.NdjsonQuery (Text, Text)
+lodgeNoteQuery =
+  NDJ.whenFieldEq "kind" "report"
+    *> NDJ.nested "entry"
+         ( NDJ.whenFieldEq "bureau" "blue_rose"
+        *> NDJ.whenFieldEq "status" "open"
+        *> ((,) <$> NDJ.matchPath ["record", "memo"] <*> NDJ.field "agent")
+         )
+
+-- Fold an in-memory NDJSON ByteString (or stream a file with foldNdjsonQueryFile):
+-- NDJ.foldNdjsonQuery ndjsonBytes lodgeNoteQuery (\acc x -> x : acc) []
+--   == Right [("owls are not what they seem", "cooper")]
+```
+
+Unlike strict `runObjectQuery` and `Data.Talos.Stream`, `Data.Talos.Ndjson` assumes one JSON value per `\n`-delimited line and unique keys per object (we use a policy of first-match-wins, so trailing unvisited fields on a line are skipped rather than checked).
 
 ### Effectful Decoding (`Data.Talos.Trans` — `DecoderT`, `ObjectQueryT` & `FoldM`)
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1.0 — 2026-12-22
+
+* Added opt-in high-throughput NDJSON module `Data.Talos.Ndjson` with Stage-1 per-line document indexing (`NdjsonIndex`, `NdjsonWorkspace`, `indexNdjson`, `indexNdjsonWith`, `splitNdjsonChunks`) across the SIMD, SWAR, and `-f+c-simd` backends.
+* Added early-exit filtering and projection (`NdjsonQuery`, `CompiledNdjsonQuery`, `MatchResult`, `whenFieldEq`, `whenPathEq`, `whenFieldWith`, `whenFieldPresent`, `matchField`, `matchPath`, `fromObjectQuery`, and `foldNdjsonQuery*` streaming folds) plus `runObjectQueryEarly` in `Data.Talos.Query`.
+* Added zero-allocation raw-byte string comparison (`decodeStringEq`, `decodeStringEqUtf8`, `decodeStringEqShort` in `Data.Talos.OnDemand`, backed by `decodeStringEq#`).
+
 ## 0.2.0.0 — 2026-12-22
 
 ### Breaking

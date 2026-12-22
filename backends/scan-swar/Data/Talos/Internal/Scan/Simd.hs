@@ -7,12 +7,13 @@
 module Data.Talos.Internal.Scan.Simd
   ( simdAvailable
   , scanSimdInto
+  , scanNdjsonSimdInto
   ) where
 
 import Data.Talos.Error (ScanError)
 import Data.Talos.Internal.Buffer (PaddedBuffer)
-import Data.Talos.Internal.Scan.BitLogic (StructuralIndex)
-import Data.Talos.Internal.Scan.Swar (scanSwarInto)
+import Data.Talos.Internal.Scan.BitLogic (StructuralIndex, NdjsonIndex, DocBuf)
+import Data.Talos.Internal.Scan.Swar (scanSwarInto, scanNdjsonSwarInto)
 import GHC.Exts (MutableByteArray#, RealWorld)
 
 simdAvailable :: Bool
@@ -23,3 +24,10 @@ scanSimdInto
   -> MutableByteArray# RealWorld
   -> IO (Either ScanError StructuralIndex)
 scanSimdInto = scanSwarInto
+
+scanNdjsonSimdInto
+  :: PaddedBuffer
+  -> MutableByteArray# RealWorld
+  -> DocBuf
+  -> IO (Either ScanError (NdjsonIndex, DocBuf))
+scanNdjsonSimdInto = scanNdjsonSwarInto

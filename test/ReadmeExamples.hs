@@ -30,6 +30,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map.Strict as M
 import Data.Talos (decodeText)
 import qualified Data.Talos.Encode.Do as J
+import qualified Data.Talos.Ndjson as NDJ
 import Data.Talos.Prelude
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -140,6 +141,19 @@ decodeOrders = foldFieldM "orders" orderQ (generalizeFold toListF)
                 Just name -> pure name
                 Nothing   -> lift (lift (Left ("Unknown product: " <> T.pack (show pid)))))
         <*> fieldT "qty"
+
+--------------------------------------------------------------------------------
+-- 4b. Fast Line-Delimited NDJSON (Data.Talos.Ndjson)
+--------------------------------------------------------------------------------
+
+lodgeNoteQuery :: NDJ.NdjsonQuery (Text, Text)
+lodgeNoteQuery =
+  NDJ.whenFieldEq "kind" "report"
+    *> NDJ.nested "entry"
+         ( NDJ.whenFieldEq "bureau" "blue_rose"
+        *> NDJ.whenFieldEq "status" "open"
+        *> ((,) <$> NDJ.matchPath ["record", "memo"] <*> NDJ.field "agent")
+         )
 
 --------------------------------------------------------------------------------
 -- 5. Manual Encoding: Fields / Elems & QualifiedDo
@@ -362,6 +376,17 @@ main = do
            ])
     (decodeStream bs
       (foldField "statuses" flatTweetDecoder (filterF (\t -> ftRetweets t >= 15) toListF)))
+
+  -- 5b. Fast Line-Delimited NDJSON (Data.Talos.Ndjson)
+  let ndjsonBytes :: BS.ByteString
+      ndjsonBytes = mconcat
+        [ "{\"kind\":\"ping\",\"ts\":1}\n"
+        , "{\"kind\":\"report\",\"entry\":{\"bureau\":\"blue_rose\",\"status\":\"open\",\"agent\":\"cooper\",\"record\":{\"memo\":\"owls are not what they seem\",\"transcript\":\"...\"}}}\n"
+        , "{\"kind\":\"report\",\"entry\":{\"bureau\":\"blue_rose\",\"status\":\"closed\",\"agent\":\"cole\",\"record\":{\"memo\":\"archived\"}}}\n"
+        ]
+  assertEq "NdjsonQuery lodgeNoteQuery"
+    (Right [("owls are not what they seem", "cooper")])
+    (NDJ.foldNdjsonQuery ndjsonBytes lodgeNoteQuery (\acc x -> x : acc) [])
 
   -- 6. Effectful DecoderT + ObjectQueryT + FoldM (cross-document ref resolution)
   let catalog = M.fromList [(42, "Cherry Pie"), (99, "Damn Fine Coffee")]

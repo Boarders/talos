@@ -1,6 +1,6 @@
 cabal-version: 3.4
 name:          talos
-version:       0.2.0.0
+version:       0.2.1.0
 synopsis:      Pure Haskell SIMD-accelerated On-Demand JSON parser and encoder (zero FFI)
 description:
   A pure Haskell (zero-FFI by default) JSON parser and encoder modeled on
@@ -104,6 +104,7 @@ library
     Data.Talos.Decode
     Data.Talos.Fold
     Data.Talos.Query
+    Data.Talos.Ndjson
     Data.Talos.Stream
     Data.Talos.Trans
     Data.Talos.Encode
@@ -120,6 +121,7 @@ library
     Data.Talos.Internal.Ryu
     Data.Talos.Internal.Encode
     Data.Talos.Internal.Encode.Fast
+    Data.Talos.Internal.Query
   build-depends:
     , base                 >= 4.23 && < 5
     , bytestring           >= 0.12 && < 0.13
@@ -158,6 +160,7 @@ test-suite talos-test
     Test.Properties.Ergonomics
     Test.Properties.Audit
     Test.Properties.QueryAndFold
+    Test.Properties.Ndjson
     Test.Properties.InstancesAndErrors
   build-depends:
     , aeson                >= 2.2

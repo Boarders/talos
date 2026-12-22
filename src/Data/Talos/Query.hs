@@ -61,6 +61,7 @@ module Data.Talos.Query
     -- * Applicative single-pass multi-field ObjectQuery DSL
   , ObjectQuery
   , runObjectQuery
+  , runObjectQueryEarly
     -- ** Required & optional fields (using FromJson)
   , field
   , fieldOpt
@@ -90,15 +91,19 @@ import Data.Talos.OnDemand
   , decodeNull, decodeNullable, eqKeyShort, failDecoder, peekType, skipValue
   , withObjectScoped
   )
+import Data.Talos.Internal.Query
+  ( ObjectQuery(..), SlotBuf(..), SlotSpec(..), bit64#, fullMask64#
+  , isMissingSlot, missingSentinel, qPrependKey, qTokByte#, qTokOff#
+  , skipObjectRest#
+  )
 import Data.Talos.Internal.String (decodeStringAt#, scanStringEnd#)
-import Data.Talos.Error (PathSegment(..), prependPath)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.Exts
   ( Any, ByteArray#, Int(..), Int#, RealWorld, SmallArray#, SmallMutableArray#
-  , State#, indexSmallArray#, indexWord32Array#, indexWord8Array#, isTrue#
-  , newSmallArray#, reallyUnsafePtrEquality#, unsafeFreezeSmallArray#
-  , word2Int#, word32ToWord#, word8ToWord#, writeSmallArray#, (+#), (-#)
+  , State#, Word64#, and64#, eqWord64#, indexSmallArray#, indexWord8Array#
+  , isTrue#, newSmallArray#, not64#, or64#, runRW#, unsafeFreezeSmallArray#
+  , word2Int#, word8ToWord#, wordToWord64#, writeSmallArray#, (+#), (-#)
   , (<=#), (==#), (/=#), (>=#)
   )
 import GHC.Generics (Generic)
@@ -199,50 +204,6 @@ instance (KnownNat idx, FromJson a) => FromJson (AtIndex idx a) where
 --------------------------------------------------------------------------------
 -- 2. Applicative single-pass multi-field ObjectQuery DSL
 --------------------------------------------------------------------------------
-
-data MissingSentinel = MissingSentinel
-
-{-# NOINLINE missingSentinel #-}
-missingSentinel :: Any
-missingSentinel = unsafeCoerce MissingSentinel
-
-{-# INLINE isMissingSlot #-}
-isMissingSlot :: Any -> Bool
-isMissingSlot x = isTrue# (reallyUnsafePtrEquality# x missingSentinel)
-
-data SlotSpec = SlotSpec ![T.Text] !Bool !(Decoder Any)
-
--- | An Applicative query describing a set of (possibly deeply nested) JSON
--- object fields to extract into a Haskell value @a@ in a single On-Demand pass.
---
--- Shared path prefixes (such as @["user", "id"]@ and @["user", "screen_name"]@)
--- are automatically merged into a single prefix trie when 'runObjectQuery' is
--- called, so each nested object is visited only once and all unrequested
--- subtrees are skipped via 'skipValue'.
-data ObjectQuery a = ObjectQuery
-  !Int
-  !([SlotSpec] -> [SlotSpec])
-  !(Int# -> SmallArray# Any -> (# JsonError | a #))
-
-instance Functor ObjectQuery where
-  {-# INLINE fmap #-}
-  fmap f (ObjectQuery n s r) =
-    ObjectQuery n s $ \off# arr# ->
-      case r off# arr# of
-        (# e | #) -> (# e | #)
-        (# | a #) -> (# | f a #)
-
-instance Applicative ObjectQuery where
-  {-# INLINE pure #-}
-  pure a = ObjectQuery 0 id (\_ _ -> (# | a #))
-  {-# INLINE (<*>) #-}
-  ObjectQuery n1@(I# n1#) s1 r1 <*> ObjectQuery n2 s2 r2 =
-    ObjectQuery (n1 + n2) (s1 . s2) $ \off# arr# ->
-      case r1 off# arr# of
-        (# e | #) -> (# e | #)
-        (# | f #) -> case r2 (off# +# n1#) arr# of
-          (# e | #) -> (# e | #)
-          (# | a #) -> (# | f a #)
 
 -- | Extract a required field using its 'FromJson' instance.
 --
@@ -373,7 +334,7 @@ nested k (ObjectQuery n specsD readFn) =
 
 data QueryAction
   = QLeafOne   Int# !(Decoder Any)
-  | QSubObject !Bool ![Int] !QueryTrie
+  | QSubObject !Bool ![Int] !Word64# !QueryTrie
   | QMulti     ![QueryAction]
 
 -- | Compiled prefix trie node: unboxed 'SBS.ShortByteString' keys paired
@@ -393,20 +354,28 @@ compileTrie = annotateSlots . foldl' insertSlot TrieNil . zip [0..]
 
     annotateAct :: QueryAction -> QueryAction
     annotateAct a@(QLeafOne _ _) = a
-    annotateAct (QSubObject allOpt _ sub) =
-      let !sub' = annotateSlots sub
+    annotateAct (QSubObject allOpt _ _ sub) =
+      let !sub'  = annotateSlots sub
           !slots = collectTrieSlots sub'
-      in QSubObject allOpt slots sub'
+          !mask  = slotsMask# slots
+      in QSubObject allOpt slots mask sub'
     annotateAct (QMulti acts) = QMulti (map annotateAct acts)
+
+    slotsMask# :: [Int] -> Word64#
+    slotsMask# [] = wordToWord64# 0##
+    slotsMask# (I# i# : rs) =
+      if isTrue# (i# >=# 0#) && isTrue# (i# <=# 63#)
+        then or64# (bit64# i#) (slotsMask# rs)
+        else slotsMask# rs
 
     collectTrieSlots :: QueryTrie -> [Int]
     collectTrieSlots TrieNil = []
     collectTrieSlots (TrieCons _ act rest) = collectActSlots act ++ collectTrieSlots rest
 
     collectActSlots :: QueryAction -> [Int]
-    collectActSlots (QLeafOne i# _)         = [I# i#]
-    collectActSlots (QSubObject _ slots _)  = slots
-    collectActSlots (QMulti acts)           = concatMap collectActSlots acts
+    collectActSlots (QLeafOne i# _)            = [I# i#]
+    collectActSlots (QSubObject _ slots _ _)   = slots
+    collectActSlots (QMulti acts)              = concatMap collectActSlots acts
 
     insertSlot :: QueryTrie -> (Int, SlotSpec) -> QueryTrie
     insertSlot trie (I# slotIdx#, SlotSpec path opt dec) = insertPath path opt slotIdx# dec trie
@@ -428,54 +397,31 @@ compileTrie = annotateSlots . foldl' insertSlot TrieNil . zip [0..]
 
     upsertNested :: SBS.ShortByteString -> [T.Text] -> Bool -> Int# -> Decoder Any -> QueryTrie -> QueryTrie
     upsertNested k ks opt slotIdx# dec TrieNil =
-      TrieCons k (QSubObject opt [] (insertPath ks opt slotIdx# dec TrieNil)) TrieNil
+      TrieCons k (QSubObject opt [] (wordToWord64# 0##) (insertPath ks opt slotIdx# dec TrieNil)) TrieNil
     upsertNested k ks opt slotIdx# dec (TrieCons k' act' rest)
       | k == k'   = TrieCons k' (mergeNested act' ks opt slotIdx# dec) rest
       | otherwise = TrieCons k' act' (upsertNested k ks opt slotIdx# dec rest)
 
     mergeNested :: QueryAction -> [T.Text] -> Bool -> Int# -> Decoder Any -> QueryAction
-    mergeNested (QSubObject allOpt _ sub) ks opt slotIdx# dec =
-      QSubObject (allOpt && opt) [] (insertPath ks opt slotIdx# dec sub)
+    mergeNested (QSubObject allOpt _ _ sub) ks opt slotIdx# dec =
+      QSubObject (allOpt && opt) [] (wordToWord64# 0##) (insertPath ks opt slotIdx# dec sub)
     mergeNested (QMulti acts) ks opt slotIdx# dec =
       case goActs acts of
         Just acts' -> QMulti acts'
-        Nothing    -> QMulti (acts ++ [QSubObject opt [] (insertPath ks opt slotIdx# dec TrieNil)])
+        Nothing    -> QMulti (acts ++ [QSubObject opt [] (wordToWord64# 0##) (insertPath ks opt slotIdx# dec TrieNil)])
       where
         goActs [] = Nothing
-        goActs (QSubObject allOpt _ sub : rest) =
-          Just (QSubObject (allOpt && opt) [] (insertPath ks opt slotIdx# dec sub) : rest)
+        goActs (QSubObject allOpt _ _ sub : rest) =
+          Just (QSubObject (allOpt && opt) [] (wordToWord64# 0##) (insertPath ks opt slotIdx# dec sub) : rest)
         goActs (a : rest) = (a :) <$> goActs rest
     mergeNested other ks opt slotIdx# dec =
-      mergeAction other (QSubObject opt [] (insertPath ks opt slotIdx# dec TrieNil))
+      mergeAction other (QSubObject opt [] (wordToWord64# 0##) (insertPath ks opt slotIdx# dec TrieNil))
 
     mergeAction :: QueryAction -> QueryAction -> QueryAction
     mergeAction (QMulti as) (QMulti bs) = QMulti (as ++ bs)
     mergeAction (QMulti as) b           = QMulti (as ++ [b])
     mergeAction a           (QMulti bs) = QMulti (a : bs)
     mergeAction a           b           = QMulti [a, b]
-
--- | Scoped per-object mutable slot buffer. Allocated fresh on entry to
--- 'runObjectQuery', mutated in-place along a single linear @State# RealWorld@
--- token, and frozen in-place when @}@ closes.
-data SlotBuf = SlotBuf (SmallMutableArray# RealWorld Any)
-
-{-# INLINE qTokOff# #-}
-qTokOff# :: ByteArray# -> Int# -> Int#
-qTokOff# idxs i = word2Int# (word32ToWord# (indexWord32Array# idxs i))
-
-{-# INLINE qTokByte# #-}
-qTokByte# :: ByteArray# -> ByteArray# -> Int# -> Int#
-qTokByte# bs idxs i = word2Int# (word8ToWord# (indexWord8Array# bs (qTokOff# idxs i)))
-
-{-# NOINLINE qPrependKey #-}
-qPrependKey :: RawKey -> JsonError -> JsonError
-qPrependKey _  e@(MaxDepthExceeded _) = e
-qPrependKey _  e@(UnknownField _)     = e
-qPrependKey _  e@(DuplicateKey _ _)   = e
-qPrependKey (RawKey bs kOff _ _ _) e =
-  case decodeStringAt# bs kOff of
-    (# | k #) -> prependPath (PathKey k) e
-    (# _ | #) -> e
 
 -- | Compile an 'ObjectQuery' ONCE into a single-pass On-Demand 'Decoder'.
 --
@@ -599,7 +545,7 @@ runObjectQuery (ObjectQuery nSlots@(I# nSlots#) specsD readFn) =
         (# | (# i', !v #) #) ->
           let !s' = writeSmallArray# marr# slotIdx# v s
           in (# s', (# | i' #) #)
-    runAction (QSubObject allOpt childSlots subTrie) marr# bs idxs n maxD remD i s0 =
+    runAction (QSubObject allOpt childSlots _ subTrie) marr# bs idxs n maxD remD i s0 =
       let !s1 = resetSlots childSlots marr# s0
       in if allOpt
            then case runDecoder# peekType bs idxs n maxD remD i of
@@ -622,3 +568,191 @@ runObjectQuery (ObjectQuery nSlots@(I# nSlots#) specsD readFn) =
       case runAction a marr# bs idxs n maxD remD i s of
         (# s', (# e | #) #) -> (# s', (# e | #) #)
         (# s', (# | _ #) #) -> runAction (QMulti as) marr# bs idxs n maxD remD i s'
+
+-- | Opt-in early-exit variant of 'runObjectQuery'.
+--
+-- Tracks remaining unfilled slots in an unboxed 64-bit bitmask (for queries
+-- with up to 64 slots; larger queries fall back to 'runObjectQuery'). As soon
+-- as all requested fields in the current object (or nested sub-object) have
+-- been populated, stops scanning keys and advances directly to the closing @}@
+-- via an unboxed brace-depth skip ('skipObjectRest#').
+--
+-- __Trade-offs compared to strict 'runObjectQuery':__
+--
+-- * Assumes unique keys per object (first-match-wins once all slots are filled).
+-- * Does not validate trailing unvisited fields after early exit.
+--
+-- >>> decodeStream house (runObjectQueryEarly (field @Text "address"))
+-- Right "Ash Tree Lane"
+{-# INLINE runObjectQueryEarly #-}
+runObjectQueryEarly :: ObjectQuery a -> Decoder a
+runObjectQueryEarly q@(ObjectQuery nSlots@(I# nSlots#) specsD readFn)
+  | nSlots > 64 = runObjectQuery q
+  | otherwise =
+      let !specs = specsD []
+          !hasEmptyPath = any (\(SlotSpec ps _ _) -> null ps) specs
+          !trie = compileTrie specs
+      in if hasEmptyPath
+           then failDecoder (CustomError "Empty key path in ObjectQuery")
+           else if nSlots == 0
+             then Decoder $ \bs idxs n maxD remD i0 ->
+                    if isTrue# (i0 >=# n)
+                      then (# UnexpectedEOF | #)
+                      else if isTrue# (qTokByte# bs idxs i0 /=# 0x7B#)
+                        then (# ExpectedChar '{' (I# (qTokOff# idxs i0)) | #)
+                        else case runDecoder# skipValue bs idxs n maxD remD i0 of
+                               (# e | #)            -> (# e | #)
+                               (# | (# iE, () #) #) ->
+                                 case runEmptyRead readFn of
+                                   (# e | #) -> (# e | #)
+                                   (# | a #) -> (# | (# iE, a #) #)
+             else
+               let !initMask = fullMask64# nSlots#
+               in Decoder $ \bs idxs n maxD remD i0 ->
+                    runEarlyRoot nSlots# initMask trie readFn bs idxs n maxD remD i0
+  where
+    runEmptyRead :: (Int# -> SmallArray# Any -> (# JsonError | a #)) -> (# JsonError | a #)
+    runEmptyRead fn =
+      runRW# $ \s0 ->
+        case newSmallArray# 0# missingSentinel s0 of
+          (# s1, marr# #) ->
+            case unsafeFreezeSmallArray# marr# s1 of
+              (# _, arr# #) -> fn 0# arr#
+
+    resetSlotsEarly :: [Int] -> SmallMutableArray# RealWorld Any -> State# RealWorld -> State# RealWorld
+    resetSlotsEarly [] _ s = s
+    resetSlotsEarly (I# idx# : rs) marr# s =
+      let !s' = writeSmallArray# marr# idx# missingSentinel s
+      in resetSlotsEarly rs marr# s'
+
+    runEarlyRoot
+      :: Int# -> Word64# -> QueryTrie
+      -> (Int# -> SmallArray# Any -> (# JsonError | a #))
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int#
+      -> (# JsonError | (# Int#, a #) #)
+    runEarlyRoot slots# initMask trie fn bs idxs n maxD remD i0 =
+      runRW# $ \s0 ->
+        case newSmallArray# slots# missingSentinel s0 of
+          (# s1, marr# #) ->
+            case walkObjEarly initMask trie marr# bs idxs n maxD remD i0 initMask s1 of
+              (# _, (# e | #) #) -> (# e | #)
+              (# s2, (# | (# iEnd, _ #) #) #) ->
+                case unsafeFreezeSmallArray# marr# s2 of
+                  (# _, arr# #) ->
+                    case fn 0# arr# of
+                      (# e | #) -> (# e | #)
+                      (# | a #) -> (# | (# iEnd, a #) #)
+
+    walkObjEarly
+      :: Word64# -> QueryTrie -> SmallMutableArray# RealWorld Any
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> Word64#
+      -> State# RealWorld
+      -> (# State# RealWorld, (# JsonError | (# Int#, Word64# #) #) #)
+    walkObjEarly !subMask !subTrie marr# bs idxs n maxD remD i0 remMask0 s0 =
+      if isTrue# (i0 >=# n)
+        then (# s0, (# UnexpectedEOF | #) #)
+        else
+          let !b0 = qTokByte# bs idxs i0
+          in if isTrue# (b0 /=# 0x7B#) -- '{'
+               then (# s0, (# ExpectedChar '{' (I# (qTokOff# idxs i0)) | #) #)
+               else if isTrue# (remD <=# 0#)
+                 then (# s0, (# MaxDepthExceeded (I# maxD) | #) #)
+                 else
+                   let !i1    = i0 +# 1#
+                       !remD' = remD -# 1#
+                   in if isTrue# (i1 >=# n)
+                        then (# s0, (# UnexpectedEOF | #) #)
+                        else if isTrue# (qTokByte# bs idxs i1 ==# 0x7D#) -- '}'
+                          then (# s0, (# | (# i1 +# 1#, and64# remMask0 (not64# subMask) #) #) #)
+                          else goObj i1 remD' remMask0 s0
+      where
+        goObj i remD' remMask s =
+          if isTrue# (i +# 1# >=# n)
+            then (# s, (# UnexpectedEOF | #) #)
+            else
+              let !kOff = qTokOff# idxs i
+                  !kb   = word2Int# (word8ToWord# (indexWord8Array# bs kOff))
+              in if isTrue# (kb /=# 0x22#) -- '"'
+                   then (# s, (# ExpectedChar '"' (I# kOff) | #) #)
+                   else
+                     let !kStart = kOff +# 1#
+                         !(# kEnd, kHasEsc #) = scanStringEnd# bs kStart
+                         !kLen = kEnd -# kStart
+                         !colonIdx = i +# 1#
+                     in if isTrue# (kHasEsc /=# 0#)
+                          then case decodeStringAt# bs kOff of
+                                 (# e | #) -> (# s, (# e | #) #)
+                                 (# | _ #) -> contObj kOff kStart kLen kHasEsc colonIdx remD' remMask s
+                          else contObj kOff kStart kLen kHasEsc colonIdx remD' remMask s
+
+        {-# INLINE contObj #-}
+        contObj kOff kStart kLen kHasEsc colonIdx remD' remMask s =
+          if isTrue# (qTokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
+            then (# s, (# ExpectedChar ':' (I# (qTokOff# idxs colonIdx)) | #) #)
+            else
+              let !rawKey = RawKey bs kOff kStart kLen kHasEsc
+              in case matchTrieEarly rawKey subTrie marr# bs idxs n maxD remD' (colonIdx +# 1#) remMask s of
+                   (# s', (# e | #) #) -> (# s', (# qPrependKey rawKey e | #) #)
+                   (# s', (# | (# iNext, remMask' #) #) #) ->
+                     case eqWord64# (and64# remMask' subMask) (wordToWord64# 0##) of
+                       1# ->
+                         case skipObjectRest# bs idxs n iNext of
+                           (# e | #)  -> (# s', (# e | #) #)
+                           (# | iE #) -> (# s', (# | (# iE, remMask' #) #) #)
+                       _ ->
+                         if isTrue# (iNext >=# n)
+                           then (# s', (# UnexpectedEOF | #) #)
+                           else case qTokByte# bs idxs iNext of
+                             0x2C# -> goObj (iNext +# 1#) remD' remMask' s' -- ','
+                             0x7D# -> (# s', (# | (# iNext +# 1#, and64# remMask' (not64# subMask) #) #) #)
+                             _     -> (# s', (# ExpectedChar '}' (I# (qTokOff# idxs iNext)) | #) #)
+
+    matchTrieEarly
+      :: RawKey -> QueryTrie -> SmallMutableArray# RealWorld Any
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> Word64#
+      -> State# RealWorld
+      -> (# State# RealWorld, (# JsonError | (# Int#, Word64# #) #) #)
+    matchTrieEarly !_ TrieNil _ bs idxs n maxD remD i remMask s =
+      case runDecoder# skipValue bs idxs n maxD remD i of
+        (# e | #)            -> (# s, (# e | #) #)
+        (# | (# i', () #) #) -> (# s, (# | (# i', remMask #) #) #)
+    matchTrieEarly !rk (TrieCons k act rest) marr# bs idxs n maxD remD i remMask s
+      | eqKeyShort k rk = runActionEarly act marr# bs idxs n maxD remD i remMask s
+      | otherwise       = matchTrieEarly rk rest marr# bs idxs n maxD remD i remMask s
+
+    runActionEarly
+      :: QueryAction -> SmallMutableArray# RealWorld Any
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> Word64#
+      -> State# RealWorld
+      -> (# State# RealWorld, (# JsonError | (# Int#, Word64# #) #) #)
+    runActionEarly (QLeafOne slotIdx# dec) marr# bs idxs n maxD remD i remMask s =
+      case runDecoder# dec bs idxs n maxD remD i of
+        (# e | #)            -> (# s, (# e | #) #)
+        (# | (# i', !v #) #) ->
+          let !s'       = writeSmallArray# marr# slotIdx# v s
+              !remMask' = and64# remMask (not64# (bit64# slotIdx#))
+          in (# s', (# | (# i', remMask' #) #) #)
+    runActionEarly (QSubObject allOpt childSlots subMask subTrie) marr# bs idxs n maxD remD i remMask s0 =
+      let !s1 = resetSlotsEarly childSlots marr# s0
+      in if allOpt
+           then case runDecoder# peekType bs idxs n maxD remD i of
+                  (# e | #) -> (# s1, (# e | #) #)
+                  (# | (# _, JNull #) #) ->
+                    case runDecoder# decodeNull bs idxs n maxD remD i of
+                      (# e | #)            -> (# s1, (# e | #) #)
+                      (# | (# i', () #) #) ->
+                        (# s1, (# | (# i', and64# remMask (not64# subMask) #) #) #)
+                  (# | (# _, _ #) #) ->
+                    walkObjEarly subMask subTrie marr# bs idxs n maxD remD i remMask s1
+           else walkObjEarly subMask subTrie marr# bs idxs n maxD remD i remMask s1
+    runActionEarly (QMulti []) _ bs idxs n maxD remD i remMask s =
+      case runDecoder# skipValue bs idxs n maxD remD i of
+        (# e | #)            -> (# s, (# e | #) #)
+        (# | (# i', () #) #) -> (# s, (# | (# i', remMask #) #) #)
+    runActionEarly (QMulti [a]) marr# bs idxs n maxD remD i remMask s =
+      runActionEarly a marr# bs idxs n maxD remD i remMask s
+    runActionEarly (QMulti (a:as)) marr# bs idxs n maxD remD i remMask s =
+      case runActionEarly a marr# bs idxs n maxD remD i remMask s of
+        (# s', (# e | #) #)             -> (# s', (# e | #) #)
+        (# s', (# | (# _, remMask' #) #) #) ->
+          runActionEarly (QMulti as) marr# bs idxs n maxD remD i remMask' s'

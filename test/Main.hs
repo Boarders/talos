@@ -24,6 +24,7 @@ import Test.Properties.Differential (differentialTests)
 import Test.Properties.Ergonomics (ergonomicsTests)
 import Test.Properties.GenericsAndTypes (genericsAndTypesTests)
 import Test.Properties.InstancesAndErrors (instancesAndErrorsTests)
+import Test.Properties.Ndjson (ndjsonTests)
 import Test.Properties.QueryAndFold (queryAndFoldTests)
 import Test.Properties.RoundTrip (roundTripTests)
 import Test.Properties.Scan (scanPropertyTests)
@@ -232,6 +233,7 @@ main = do
         , ergonomicsTests
         , auditTests
         , queryAndFoldTests
+        , ndjsonTests
         , instancesAndErrorsTests
         ]
     ]
