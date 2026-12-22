@@ -88,9 +88,11 @@ jobs:
           cabal check
           (cd talos-aeson && cabal check)
           cabal haddock all -w ghc
+          rm -rf dist-newstyle/sdist
           cabal sdist all
-          mkdir -p /tmp/sdist-verify
-          tar -xzf dist-newstyle/sdist/talos-*.tar.gz -C /tmp/sdist-verify
-          tar -xzf dist-newstyle/sdist/talos-aeson-*.tar.gz -C /tmp/sdist-verify
-          printf "packages:\n  talos-*/talos.cabal\n  talos-aeson-*/talos-aeson.cabal\n\nallow-newer: *\n\npackage hashable\n  ghc-options: -package ghc-bignum\n" > /tmp/sdist-verify/cabal.project
+          rm -rf /tmp/sdist-verify && mkdir -p /tmp/sdist-verify
+          for tb in dist-newstyle/sdist/*.tar.gz; do
+            tar -xzf "$tb" -C /tmp/sdist-verify
+          done
+          printf "packages:\n  */*.cabal\n\nallow-newer: *\n\npackage hashable\n  ghc-options: -package ghc-bignum\n" > /tmp/sdist-verify/cabal.project
           (cd /tmp/sdist-verify && cabal build all -w ghc)
