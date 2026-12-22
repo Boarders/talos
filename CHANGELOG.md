@@ -9,6 +9,7 @@
 * Added `InputTooLarge` to `ScanError` for inputs exceeding the ~4 GiB structural index limit.
 
 ### Fixes & Improvements
+* Extracted shared SIMD/SWAR/bit-parallel, UTF-8, Ryu, Eisel-Lemire, and `PaddedBuffer` internals into `talos-simd` (upgrading `Double` parsing to Eisel-Lemire for up to 19-digit mantissas).
 * Fixed `< 4`-token block UB and `0xFF` lookup-table bug in the scanner / `-f+c-simd`, and worked around GHC 10 `-g2` build failures on `shuffleWord8X16#`.
 * Hardened `skipValue`, escaped skipped keys, `ObjectQuery`/`ObjectQueryT`, `MaxDepthExceeded` reporting, `rejectDuplicateKeys` on tagged sums, TH deriving (phantom/HKD types & tag-collision checks), and `camelToSnake` acronyms.
 * Preserved `-0.0` in `Double`, added exact binary32 `decodeFloat32` (`FromJson Float`), exact decimal encoding for `Fixed`/`NominalDiffTime`/`DiffTime`, RFC 3339 timezone offsets in `FromJsonKey UTCTime`, and O(N) huge-exponent handling in `decodeScientific`.

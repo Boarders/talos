@@ -21,6 +21,7 @@ module Data.Talos.Internal.Number
 
 import Data.Int (Int64)
 import Data.Talos.Error (JsonError(..))
+import Data.Talos.Simd.Number.EiselLemire (computeDoubleEL#)
 import qualified Data.Scientific as Sci
 import Data.Word (Word64)
 import GHC.Exts
@@ -112,9 +113,10 @@ pow10Exact k = case k of
 
 -- | Fast, exact RFC 8259 IEEE-754 'Double' parser.
 --
--- Uses Clinger's exact fast path (zero allocation, single IEEE-754 multiply or
--- divide) whenever significant digits <= 15 and |-22 <= exp10 <= 22|, and falls
--- back to exact decimal parsing for long mantissas or extreme exponents.
+-- Uses Clinger's exact fast path (1 IEEE-754 mul/div) for @<= 15@ digits and
+-- @-22 <= exp10 <= 22@, then Eisel-Lemire ('computeDoubleEL#') for up to 19
+-- significant digits across @[-342, +308]@, falling back to exact decimal
+-- parsing only for @> 19@ significant digits.
 {-# INLINE parseDoubleAt# #-}
 parseDoubleAt# :: ByteArray# -> Int# -> (# JsonError | Double# #)
 parseDoubleAt# bs off =
@@ -131,17 +133,20 @@ parseDoubleAt# bs off =
                !b1 = word2Int# (word8ToWord# (indexWord8Array# bs p1))
            in if isTrue# (b1 >=# 0x30#) && isTrue# (b1 <=# 0x39#)
                 then (# InvalidNumber (I# off) | #) -- leading zero forbidden by RFC 8259
-                else parseFracExp p1 0# 0# neg
-         else parseIntLoop (p0 +# 1#) d0 1# neg
+                else parseFracExp p1 (wordToWord64# 0##) 0# neg
+         else parseIntLoop (p0 +# 1#) (wordToWord64# (int2Word# d0)) 1# neg
   where
-    -- Scan integer digits, tracking mantissa (up to 15 digits) and total sig digits.
+    -- Scan integer digits, tracking mantissa (up to 19 digits in Word64#) and total sig digits.
     parseIntLoop p mant nSig neg =
       let !b = word2Int# (word8ToWord# (indexWord8Array# bs p))
           !d = b -# 0x30#
       in if isTrue# (d >=# 0#) && isTrue# (d <=# 9#)
            then
-             if isTrue# (nSig <# 15#)
-               then parseIntLoop (p +# 1#) (mant *# 10# +# d) (nSig +# 1#) neg
+             if isTrue# (nSig <# 19#)
+               then
+                 let !mant' = plusWord64# (timesWord64# mant (wordToWord64# 10##))
+                                          (wordToWord64# (int2Word# d))
+                 in parseIntLoop (p +# 1#) mant' (nSig +# 1#) neg
                else parseIntLoop (p +# 1#) mant (nSig +# 1#) neg
            else parseFracExp p mant nSig neg
 
@@ -165,8 +170,11 @@ parseDoubleAt# bs off =
              if isTrue# (nSig ==# 0#) && isTrue# (d ==# 0#)
                -- leading zeros after decimal point don't consume significant digits
                then parseFracLoop (p +# 1#) mant 0# (fracDigits +# 1#) neg
-               else if isTrue# (nSig <# 15#)
-                 then parseFracLoop (p +# 1#) (mant *# 10# +# d) (nSig +# 1#) (fracDigits +# 1#) neg
+               else if isTrue# (nSig <# 19#)
+                 then
+                   let !mant' = plusWord64# (timesWord64# mant (wordToWord64# 10##))
+                                            (wordToWord64# (int2Word# d))
+                   in parseFracLoop (p +# 1#) mant' (nSig +# 1#) (fracDigits +# 1#) neg
                  else parseFracLoop (p +# 1#) mant (nSig +# 1#) (fracDigits +# 1#) neg
            else parseExp p mant nSig (negateInt# fracDigits) neg
 
@@ -193,7 +201,9 @@ parseDoubleAt# bs off =
            then
              if isTrue# (eAcc <# 100000#)
                then parseExpLoop (p +# 1#) (eAcc *# 10# +# d) expNeg mant nSig expAdj neg
-               else parseExpLoop (p +# 1#) eAcc expNeg mant 99# expAdj neg
+               else
+                 let !nSig' = if isTrue# (nSig ==# 0#) then 0# else 99#
+                 in parseExpLoop (p +# 1#) eAcc expNeg mant nSig' expAdj neg
            else
              let !signedExp = if isTrue# (expNeg /=# 0#) then negateInt# eAcc else eAcc
              in finishDouble p mant nSig (expAdj +# signedExp) neg
@@ -201,7 +211,7 @@ parseDoubleAt# bs off =
     finishDouble endP mant nSig exp10 neg
       | not (isJsonDelimiter# (word2Int# (word8ToWord# (indexWord8Array# bs endP)))) =
           (# InvalidNumber (I# off) | #)
-      | isTrue# (mant ==# 0#) && isTrue# (nSig ==# 0#) =
+      | isTrue# (nSig ==# 0#) =
           -- Exact zero (e.g. 0, -0, -0e999999, -0.00000000000000000000000):
           -- preserve IEEE-754 negative zero sign bit directly!
           let !zD = if isTrue# (neg /=# 0#) then negateDouble# 0.0## else 0.0##
@@ -209,14 +219,24 @@ parseDoubleAt# bs off =
       | isTrue# (nSig <=# 15#) && isTrue# (exp10 >=# -22#) && isTrue# (exp10 <=# 22#) =
           -- Clinger's exact IEEE-754 fast path: both mantissa (< 2^53) and 10^|exp10|
           -- are exact doubles, so a single mul/div yields the exact rounded binary64!
-          let !mD = int2Double# mant
+          let !mD = int2Double# (word2Int# (word64ToWord# mant))
               !vD = if isTrue# (exp10 ==# 0#) then mD
                     else if isTrue# (exp10 ># 0#) then mD *## pow10Exact exp10
                     else mD /## pow10Exact (negateInt# exp10)
               !rD = if isTrue# (neg /=# 0#) then negateDouble# vD else vD
           in (# | rD #)
+      | isTrue# (nSig <=# 19#) =
+          if isTrue# (exp10 >=# -342#) && isTrue# (exp10 <=# 308#)
+            then case computeDoubleEL# mant exp10 neg of
+                   (# _ | #)  -> (# InvalidNumber (I# off) | #)
+                   (# | d# #) -> (# | d# #)
+            else if isTrue# (exp10 <# -342#)
+              then
+                let !zD = if isTrue# (neg /=# 0#) then negateDouble# 0.0## else 0.0##
+                in (# | zD #)
+              else (# InvalidNumber (I# off) | #)
       | otherwise =
-          -- Exact slow path for >15 significant digits or extreme exponents
+          -- Exact slow path for >19 significant digits or extreme exponents
           case parseDoubleSlow bs off endP (isTrue# (neg /=# 0#)) of
             Left e       -> (# e | #)
             Right (D# d) -> (# | d #)

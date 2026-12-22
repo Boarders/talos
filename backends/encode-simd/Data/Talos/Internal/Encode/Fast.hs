@@ -5,18 +5,15 @@
 -- | /Internal module — exported for power users (e.g. for @DerivingVia@), not covered by PVP stability guarantees./
 --
 -- 128-bit SIMD ('Word8X16#') fast-path scanner/copier for UTF-8 JSON string
--- encoding. Selected by Cabal when @flag(simd)@ is enabled (default). Zero CPP.
---
--- Note on GHC 10 SIMD primops: vector byte equality (@CMEQ@/@PCMPEQB@) and
--- movemask (@PMOVMSKB@) are not yet GHC primops, so the match mask is formed
--- via @xorWord8X16#@ + @minWord8X16#@ + @minusWord8X16#@ and unpacked as
--- @Word64X2#@. Replacing those once GHC exposes @eqWord8X16#@/@ltWord8X16#@
--- is local to 'encodeTextFast'.
+-- encoding, built on "Data.Talos.Simd.Vec16". Selected by Cabal when @flag(simd)@
+-- is enabled (default).
 module Data.Talos.Internal.Encode.Fast
   ( encodeTextFast
   ) where
 
 import Data.ByteString.Builder.Internal (BufferRange(..), BuildStep, bufferFull)
+import Data.Talos.Simd.Vec16
+  ( anyMatch16#, firstMatchIndex16#, splat16#, zeroToMask16# )
 import Data.Word (Word8)
 import Foreign.Ptr (Ptr, minusPtr, plusPtr)
 import GHC.Exts
@@ -43,22 +40,17 @@ encodeTextFast ba# end# onEscape onTail = go
       | ope `minusPtr` op < 22     = pure $ bufferFull 22 op (go p)
       | otherwise =
           let !v      = indexWord8ArrayAsWord8X16# ba# p
-              !dQuote = xorWord8X16# v (broadcastWord8X16# (wordToWord8# 0x22##))
-              !dSlash = xorWord8X16# v (broadcastWord8X16# (wordToWord8# 0x5C##))
-              !dCtrl  = andWord8X16# v (broadcastWord8X16# (wordToWord8# 0xE0##))
+              !dQuote = xorWord8X16# v (splat16# 0x22##)
+              !dSlash = xorWord8X16# v (splat16# 0x5C##)
+              !dCtrl  = andWord8X16# v (splat16# 0xE0##)
               !minAll = minWord8X16# (minWord8X16# dQuote dSlash) dCtrl
-              !ones   = broadcastWord8X16# (wordToWord8# 1##)
-              !maskV  = minusWord8X16# (minWord8X16# minAll ones) ones
-              !(# lo, hi #) = unpackWord64X2# (unsafeCoerce# maskV)
-          in if isTrue# (eqWord64# (or64# lo hi) (wordToWord64# 0##))
+              !maskV  = zeroToMask16# (splat16# 1##) minAll
+          in if not (anyMatch16# maskV)
                then do
                  IO $ \s -> (# writeWord8OffAddrAsWord8X16# op# 0# v s, () #)
                  go (p +# 16#) (BufferRange (op `plusPtr` 16) ope)
                else do
-                 let !badIdx# =
-                       if isTrue# (neWord64# lo (wordToWord64# 0##))
-                         then word2Int# (ctz64# lo) `uncheckedIShiftRL#` 3#
-                         else 8# +# (word2Int# (ctz64# hi) `uncheckedIShiftRL#` 3#)
+                 let !badIdx# = firstMatchIndex16# maskV
                  if isTrue# (badIdx# ># 0#)
                    then IO $ \s -> (# copyByteArrayToAddr# ba# p op# badIdx# s, () #)
                    else pure ()

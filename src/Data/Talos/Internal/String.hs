@@ -19,6 +19,8 @@ module Data.Talos.Internal.String
   ) where
 
 import Data.Talos.Error (JsonError(..))
+import Data.Talos.Simd.Bytes (eqRawSliceAddr#, eqRawSliceByteArray#)
+import Data.Talos.Simd.Utf8 (writeUtf8#)
 import qualified Data.Text as T
 import qualified Data.Text.Array as TA
 import qualified Data.Text.Internal as TI
@@ -38,31 +40,6 @@ scanStringEnd# bs start = go start 0#
            0x22# -> (# p, hasEsc #)
            0x5C# -> go (p +# 2#) 1#
            _     -> go (p +# 1#) hasEsc
-
--- | Compare a slice @[off .. off + len - 1]@ of @ba@ against a static NUL-free
--- 'Addr#' literal of length @expLen@ with zero allocation.
-{-# INLINE eqRawSliceAddr# #-}
-eqRawSliceAddr# :: ByteArray# -> Int# -> Int# -> Addr# -> Int# -> Bool
-eqRawSliceAddr# ba off len lit expLen
-  | isTrue# (len /=# expLen) = False
-  | otherwise = go 0#
-  where
-    go i
-      | isTrue# (i >=# len) = True
-      | otherwise =
-          let !a = indexWord8Array# ba (off +# i)
-              !b = indexWord8OffAddr# lit i
-          in if isTrue# (eqWord8# a b)
-               then go (i +# 1#)
-               else False
-
--- | Compare a slice @[off .. off + len - 1]@ of @ba@ against an entire
--- 'ByteArray#' @expBa@ of length @expLen@ with zero allocation and zero 'ForeignPtr'.
-{-# INLINE eqRawSliceByteArray# #-}
-eqRawSliceByteArray# :: ByteArray# -> Int# -> Int# -> ByteArray# -> Int# -> Bool
-eqRawSliceByteArray# ba off len expBa expLen
-  | isTrue# (len /=# expLen) = False
-  | otherwise                = isTrue# (compareByteArrays# ba off expBa 0# len ==# 0#)
 
 -- | Decode a JSON string starting at byte offset @quoteOff@ (which must be '"').
 -- Fast path (no escapes): O(1) zero-copy UTF-8 'T.Text' view into @bs@.
@@ -177,34 +154,3 @@ parseHex4# bs p =
             +# (h1 `uncheckedIShiftL#` 8#)
             +# (h2 `uncheckedIShiftL#` 4#)
             +# h3
-
-{-# INLINE writeUtf8# #-}
-writeUtf8# :: MutableByteArray# s -> Int# -> Int# -> State# s -> (# State# s, Int# #)
-writeUtf8# dst out cp s
-  | isTrue# (cp <# 0x80#) =
-      let !s1 = writeWord8Array# dst out (wordToWord8# (int2Word# cp)) s
-      in (# s1, out +# 1# #)
-  | isTrue# (cp <# 0x800#) =
-      let !b0 = 0xC0# `orI#` (cp `uncheckedIShiftRL#` 6#)
-          !b1 = 0x80# `orI#` (cp `andI#` 0x3F#)
-          !s1 = writeWord8Array# dst out (wordToWord8# (int2Word# b0)) s
-          !s2 = writeWord8Array# dst (out +# 1#) (wordToWord8# (int2Word# b1)) s1
-      in (# s2, out +# 2# #)
-  | isTrue# (cp <# 0x10000#) =
-      let !b0 = 0xE0# `orI#` (cp `uncheckedIShiftRL#` 12#)
-          !b1 = 0x80# `orI#` ((cp `uncheckedIShiftRL#` 6#) `andI#` 0x3F#)
-          !b2 = 0x80# `orI#` (cp `andI#` 0x3F#)
-          !s1 = writeWord8Array# dst out (wordToWord8# (int2Word# b0)) s
-          !s2 = writeWord8Array# dst (out +# 1#) (wordToWord8# (int2Word# b1)) s1
-          !s3 = writeWord8Array# dst (out +# 2#) (wordToWord8# (int2Word# b2)) s2
-      in (# s3, out +# 3# #)
-  | otherwise =
-      let !b0 = 0xF0# `orI#` (cp `uncheckedIShiftRL#` 18#)
-          !b1 = 0x80# `orI#` ((cp `uncheckedIShiftRL#` 12#) `andI#` 0x3F#)
-          !b2 = 0x80# `orI#` ((cp `uncheckedIShiftRL#` 6#) `andI#` 0x3F#)
-          !b3 = 0x80# `orI#` (cp `andI#` 0x3F#)
-          !s1 = writeWord8Array# dst out (wordToWord8# (int2Word# b0)) s
-          !s2 = writeWord8Array# dst (out +# 1#) (wordToWord8# (int2Word# b1)) s1
-          !s3 = writeWord8Array# dst (out +# 2#) (wordToWord8# (int2Word# b2)) s2
-          !s4 = writeWord8Array# dst (out +# 3#) (wordToWord8# (int2Word# b3)) s3
-      in (# s4, out +# 4# #)

@@ -74,7 +74,7 @@ jobs:
       - name: Build & test (64-bit SWAR fallback, -f-simd)
         if: matrix.backend == 'swar'
         run: |
-          cabal test all -w ghc --flags="-simd" --builddir=dist-swar --test-show-details=direct
+          cabal test all -w ghc --constraint="talos -simd" --constraint="talos-simd -simd" --builddir=dist-swar --test-show-details=direct
 
       - name: Build & test (opt-in decode-only C SIMD FFI, -f+c-simd)
         if: matrix.backend == 'c-simd'
