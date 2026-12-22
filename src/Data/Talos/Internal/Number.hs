@@ -15,6 +15,7 @@ module Data.Talos.Internal.Number
   , parseWord64At#
   , parseIntegerAt#
   , parseDoubleAt#
+  , parseFloatAt#
   , parseScientificAt#
   ) where
 
@@ -200,6 +201,11 @@ parseDoubleAt# bs off =
     finishDouble endP mant nSig exp10 neg
       | not (isJsonDelimiter# (word2Int# (word8ToWord# (indexWord8Array# bs endP)))) =
           (# InvalidNumber (I# off) | #)
+      | isTrue# (mant ==# 0#) && isTrue# (nSig ==# 0#) =
+          -- Exact zero (e.g. 0, -0, -0e999999, -0.00000000000000000000000):
+          -- preserve IEEE-754 negative zero sign bit directly!
+          let !zD = if isTrue# (neg /=# 0#) then negateDouble# 0.0## else 0.0##
+          in (# | zD #)
       | isTrue# (nSig <=# 15#) && isTrue# (exp10 >=# -22#) && isTrue# (exp10 <=# 22#) =
           -- Clinger's exact IEEE-754 fast path: both mantissa (< 2^53) and 10^|exp10|
           -- are exact doubles, so a single mul/div yields the exact rounded binary64!
@@ -211,22 +217,47 @@ parseDoubleAt# bs off =
           in (# | rD #)
       | otherwise =
           -- Exact slow path for >15 significant digits or extreme exponents
-          case parseDoubleSlow bs off endP of
+          case parseDoubleSlow bs off endP (isTrue# (neg /=# 0#)) of
             Left e       -> (# e | #)
             Right (D# d) -> (# | d #)
 
 {-# NOINLINE parseDoubleSlow #-}
-parseDoubleSlow :: ByteArray# -> Int# -> Int# -> Either JsonError Double
-parseDoubleSlow bs start end =
+parseDoubleSlow :: ByteArray# -> Int# -> Int# -> Bool -> Either JsonError Double
+parseDoubleSlow bs start end isNeg =
   let !str = go start
   in case readMaybe str :: Maybe Double of
-       Just d | not (isInfinite d) && not (isNaN d) -> Right d
+       Just d | not (isInfinite d) && not (isNaN d) ->
+         -- Preserve IEEE-754 -0.0 when a negative number underflows to zero
+         -- (readMaybe passes through Rational where negate 0 == 0).
+         Right (if isNeg && d == 0 then -0.0 else d)
        _ -> Left (InvalidNumber (I# start))
   where
     go p
       | isTrue# (p >=# end) = []
       | otherwise =
           toEnum (I# (word2Int# (word8ToWord# (indexWord8Array# bs p)))) : go (p +# 1#)
+
+-- | Parse an exact RFC 8259 IEEE-754 'Float' (binary32) without double-rounding
+-- through 'Double', preserving @-0.0@ and rejecting overflow to @Infinity@.
+{-# INLINE parseFloatAt# #-}
+parseFloatAt# :: ByteArray# -> Int# -> (# JsonError | Float# #)
+parseFloatAt# bs off =
+  let !b0 = word2Int# (word8ToWord# (indexWord8Array# bs off))
+      !isNeg = isTrue# (b0 ==# 0x2D#)
+  in case parseScientificAt# bs off of
+       Left e -> (# e | #)
+       Right sci ->
+         case Sci.toBoundedRealFloat sci :: Either Float Float of
+           Right f
+             | isInfinite f || isNaN f -> (# InvalidNumber (I# off) | #)
+             | otherwise ->
+                 let !(F# f#) = if isNeg && f == 0 then -0.0 else f
+                 in (# | f# #)
+           Left f
+             | isInfinite f -> (# InvalidNumber (I# off) | #)
+             | otherwise    ->
+                 let !(F# f#) = if isNeg then -0.0 else 0.0
+                 in (# | f# #)
 
 -- | Parse an RFC 8259 unsigned 64-bit integer starting at byte offset @off@.
 -- Rejects negative numbers, leading zeros, fractions/exponents, and overflow > @2^64 - 1@.
@@ -381,6 +412,12 @@ parseScientificAt# bs off =
              in parseFracLoop (p +# 1#) m' tz' (fracCnt + 1) neg
            else parseExp p mant tz fracCnt neg
 
+    -- Cap raw exponent accumulation so huge exponents like "1e999999..." parse in
+    -- O(n) time without quadratic bignum multiplication while still validating
+    -- all trailing digits and permitting mant == 0 (e.g. 0e999999...).
+    expLimit :: Integer
+    expLimit = toInteger (maxBound :: Int) + 1000000000
+
     parseExp p !mant !tz !fracCnt neg =
       let !b = word2Int# (word8ToWord# (indexWord8Array# bs p))
       in if isTrue# (b ==# 0x65#) || isTrue# (b ==# 0x45#)
@@ -394,24 +431,30 @@ parseScientificAt# bs off =
                  !d0 = word2Int# (word8ToWord# (indexWord8Array# bs p2)) -# 0x30#
              in if isTrue# (d0 <# 0#) || isTrue# (d0 ># 9#)
                   then Left (InvalidNumber (I# off))
-                  else parseExpLoop (p2 +# 1#) (toInteger (I# d0)) expNeg mant tz fracCnt neg
-           else finishSci p mant (tz - fracCnt) neg
+                  else parseExpLoop (p2 +# 1#) (toInteger (I# d0)) False expNeg mant tz fracCnt neg
+           else finishSci p mant (tz - fracCnt) False neg
 
-    parseExpLoop p !eAcc expNeg !mant !tz !fracCnt neg =
+    parseExpLoop p !eAcc !eOver expNeg !mant !tz !fracCnt neg =
       let !b = word2Int# (word8ToWord# (indexWord8Array# bs p))
           !d = b -# 0x30#
       in if isTrue# (d >=# 0#) && isTrue# (d <=# 9#)
-           then parseExpLoop (p +# 1#) (eAcc * 10 + toInteger (I# d)) expNeg mant tz fracCnt neg
+           then
+             if eOver
+               then parseExpLoop (p +# 1#) eAcc True expNeg mant tz fracCnt neg
+               else
+                 let !eAcc' = eAcc * 10 + toInteger (I# d)
+                     !over' = eAcc' > expLimit + abs (tz - fracCnt)
+                 in parseExpLoop (p +# 1#) eAcc' over' expNeg mant tz fracCnt neg
            else
              let !signedExp = if isTrue# (expNeg /=# 0#) then negate eAcc else eAcc
-             in finishSci p mant (signedExp + tz - fracCnt) neg
+             in finishSci p mant (signedExp + tz - fracCnt) eOver neg
 
-    finishSci endP !mant !netExp neg
+    finishSci endP !mant !netExp !eOver neg
       | not (isJsonDelimiter# (word2Int# (word8ToWord# (indexWord8Array# bs endP)))) =
           Left (InvalidNumber (I# off))
       | mant == 0 =
           Right (Sci.scientific 0 0)
-      | netExp < toInteger (minBound :: Int) || netExp > toInteger (maxBound :: Int) =
+      | eOver || netExp < toInteger (minBound :: Int) || netExp > toInteger (maxBound :: Int) =
           Left (InvalidNumber (I# off))
       | otherwise =
           let !signedMant = if isTrue# (neg /=# 0#) then negate mant else mant

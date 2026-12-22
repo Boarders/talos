@@ -127,6 +127,11 @@ import GHC.TypeLits (KnownSymbol, symbolVal)
 import Numeric.Natural (Natural)
 import System.IO (Handle, IOMode(..), withBinaryFile)
 
+-- $setup
+-- >>> :set -XOverloadedStrings -XTypeApplications
+-- >>> import Data.Talos.Encode
+-- >>> import Data.Text (Text)
+
 --------------------------------------------------------------------------------
 -- Encoding newtype & primitives
 --------------------------------------------------------------------------------
@@ -148,6 +153,9 @@ toBuilder :: Encoding -> BSB.Builder
 toBuilder = unEncoding
 
 -- | Encode any 'ToJson' value to a strict UTF-8 'BS.ByteString'.
+--
+-- >>> encode (315 :: Int, "Great Northern" :: Text)
+-- "[315,\"Great Northern\"]"
 {-# INLINE encode #-}
 encode :: ToJson a => a -> BS.ByteString
 encode = LBS.toStrict . encodeLazy
@@ -158,9 +166,14 @@ encodeLazy :: ToJson a => a -> LBS.ByteString
 encodeLazy = BSB.toLazyByteString . unEncoding . toEncoding
 
 -- | Encode any 'ToJson' value directly to strict UTF-8 'T.Text'.
+-- Uses lenient UTF-8 decoding so even an unchecked 'RawJson' payload cannot
+-- throw a pure 'TE.UnicodeException'.
+--
+-- >>> encodeToText ["monad", "comonad" :: Text]
+-- "[\"monad\",\"comonad\"]"
 {-# INLINE encodeToText #-}
 encodeToText :: ToJson a => a -> T.Text
-encodeToText = TE.decodeUtf8 . encode
+encodeToText = TE.decodeUtf8With (\_ _ -> Just '\xFFFD') . encode
 
 -- | Stream a JSON-encoded value directly to a file (zero intermediate strict 'BS.ByteString').
 encodeFile :: ToJson a => FilePath -> a -> IO ()
@@ -180,6 +193,9 @@ encodeToSink sink = go . encodeLazy
 
 -- | Encode a list of values as newline-delimited JSON (NDJSON / JSON Lines),
 -- one value per line terminated by @\'\\n\'@.
+--
+-- >>> encodeMany ["Silencio", "Sycamore" :: Text]
+-- "\"Silencio\"\n\"Sycamore\"\n"
 encodeMany :: ToJson a => [a] -> BS.ByteString
 encodeMany xs =
   LBS.toStrict . BSB.toLazyByteString $
@@ -209,6 +225,9 @@ defaultPrettyConfig = PrettyConfig
   }
 
 -- | Pretty-print any 'ToJson' value with 'defaultPrettyConfig' (2-space indentation).
+--
+-- >>> encodePretty (object ("lodge" .= ("white" :: Text) <> "empty" .= ([] :: [Int])))
+-- "{\n  \"lodge\": \"white\",\n  \"empty\": []\n}"
 encodePretty :: ToJson a => a -> BS.ByteString
 encodePretty = encodePrettyWith defaultPrettyConfig
 
@@ -218,16 +237,28 @@ encodePrettyWith :: ToJson a => PrettyConfig -> a -> BS.ByteString
 encodePrettyWith cfg = prettyFormatJson cfg . encode
 
 -- | Format valid canonical UTF-8 JSON bytes with indentation and newlines.
--- Empty containers stay compact (@{}@ / @[]@), and string contents are copied verbatim.
+-- Empty containers stay compact (@{}@ / @[]@), and string/scalar slices are
+-- copied in bulk rather than byte-by-byte.
+--
+-- >>> prettyFormatJson defaultPrettyConfig "{\"lodge\":\"white\",\"empty\":[]}"
+-- "{\n  \"lodge\": \"white\",\n  \"empty\": []\n}"
 prettyFormatJson :: PrettyConfig -> BS.ByteString -> BS.ByteString
 prettyFormatJson cfg bs =
-  LBS.toStrict . BSB.toLazyByteString $ go 0 0 False False
+  LBS.toStrict . BSB.toLazyByteString $ go 0 0
   where
     !len    = BS.length bs
     !step   = max 0 (prettyIndent cfg)
     !colonB = if prettySpacesAfterColon cfg then BSB.byteString ": " else BSB.char7 ':'
 
-    indentB !lvl = BSB.byteString (BS.replicate (lvl * step) 0x20)
+    -- Shared pre-allocated block of 256 ASCII spaces so indentation never allocates
+    -- O(depth) fresh ByteStrings per newline.
+    indentB :: Int -> BSB.Builder
+    indentB !lvl = emitSpaces (lvl * step)
+      where
+        emitSpaces !n
+          | n <= 0    = mempty
+          | n <= 256  = BSB.byteString (BS.take n prettySpaces256)
+          | otherwise = BSB.byteString prettySpaces256 <> emitSpaces (n - 256)
 
     nextNonWs !i
       | i >= len = Nothing
@@ -237,40 +268,73 @@ prettyFormatJson cfg bs =
                then nextNonWs (i + 1)
                else Just (i, b)
 
-    go !i !lvl !inStr !esc
+    -- Advance past a JSON string starting at opening '"' (index `i`), returning
+    -- the index immediately after the closing '"' (or `len` if unterminated).
+    scanStringEnd !i = loop (i + 1) False
+      where
+        loop !j !esc
+          | j >= len = len
+          | esc      = loop (j + 1) False
+          | otherwise =
+              let !b = BS.index bs j
+              in if b == 0x22
+                   then j + 1
+                   else if b == 0x5C
+                     then loop (j + 1) True
+                     else loop (j + 1) False
+
+    -- Advance past an unquoted JSON scalar token (number / true / false / null).
+    scanAtomEnd !i = loop (i + 1)
+      where
+        loop !j
+          | j >= len = len
+          | otherwise =
+              let !b = BS.index bs j
+              in if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+                    || b == 0x2C || b == 0x3A || b == 0x5B || b == 0x5D
+                    || b == 0x7B || b == 0x7D || b == 0x22
+                   then j
+                   else loop (j + 1)
+
+    go !i !lvl
       | i >= len = mempty
-      | inStr =
-          let !b = BS.index bs i
-              !inStr' = if esc then True else b /= 0x22
-              !esc'   = not esc && b == 0x5C
-          in BSB.word8 b <> go (i + 1) lvl inStr' esc'
       | otherwise =
           let !b = BS.index bs i
           in case b of
-               0x20 -> go (i + 1) lvl False False
-               0x09 -> go (i + 1) lvl False False
-               0x0A -> go (i + 1) lvl False False
-               0x0D -> go (i + 1) lvl False False
-               0x22 -> BSB.word8 0x22 <> go (i + 1) lvl True False
-               0x3A -> colonB <> go (i + 1) lvl False False
-               0x2C -> BSB.char7 ',' <> BSB.char7 '\n' <> indentB lvl <> go (i + 1) lvl False False
+               0x20 -> go (i + 1) lvl
+               0x09 -> go (i + 1) lvl
+               0x0A -> go (i + 1) lvl
+               0x0D -> go (i + 1) lvl
+               0x22 ->
+                 let !end = scanStringEnd i
+                     !slice = BS.take (end - i) (BS.drop i bs)
+                 in BSB.byteString slice <> go end lvl
+               0x3A -> colonB <> go (i + 1) lvl
+               0x2C -> BSB.char7 ',' <> BSB.char7 '\n' <> indentB lvl <> go (i + 1) lvl
                0x7B -> -- '{'
                  case nextNonWs (i + 1) of
-                   Just (j, 0x7D) -> BSB.byteString "{}" <> go (j + 1) lvl False False
+                   Just (j, 0x7D) -> BSB.byteString "{}" <> go (j + 1) lvl
                    _ -> let !lvl' = lvl + 1
-                        in BSB.char7 '{' <> BSB.char7 '\n' <> indentB lvl' <> go (i + 1) lvl' False False
+                        in BSB.char7 '{' <> BSB.char7 '\n' <> indentB lvl' <> go (i + 1) lvl'
                0x5B -> -- '['
                  case nextNonWs (i + 1) of
-                   Just (j, 0x5D) -> BSB.byteString "[]" <> go (j + 1) lvl False False
+                   Just (j, 0x5D) -> BSB.byteString "[]" <> go (j + 1) lvl
                    _ -> let !lvl' = lvl + 1
-                        in BSB.char7 '[' <> BSB.char7 '\n' <> indentB lvl' <> go (i + 1) lvl' False False
+                        in BSB.char7 '[' <> BSB.char7 '\n' <> indentB lvl' <> go (i + 1) lvl'
                0x7D -> -- '}'
                  let !lvl' = max 0 (lvl - 1)
-                 in BSB.char7 '\n' <> indentB lvl' <> BSB.char7 '}' <> go (i + 1) lvl' False False
+                 in BSB.char7 '\n' <> indentB lvl' <> BSB.char7 '}' <> go (i + 1) lvl'
                0x5D -> -- ']'
                  let !lvl' = max 0 (lvl - 1)
-                 in BSB.char7 '\n' <> indentB lvl' <> BSB.char7 ']' <> go (i + 1) lvl' False False
-               _ -> BSB.word8 b <> go (i + 1) lvl False False
+                 in BSB.char7 '\n' <> indentB lvl' <> BSB.char7 ']' <> go (i + 1) lvl'
+               _ ->
+                 let !end = scanAtomEnd i
+                     !slice = BS.take (end - i) (BS.drop i bs)
+                 in BSB.byteString slice <> go end lvl
+
+{-# NOINLINE prettySpaces256 #-}
+prettySpaces256 :: BS.ByteString
+prettySpaces256 = BS.replicate 256 0x20
 
 --------------------------------------------------------------------------------
 -- Composable comma-interspersing Monoids (Fields for objects, Elems for arrays)
@@ -311,12 +375,18 @@ instance Monoid Elems where
   mempty = EmptyElems
 
 -- | Wrap a 'Fields' sequence in @{...}@.
+--
+-- >>> encode (object ("agent" .= ("Dale Cooper" :: Text) <> "room" .= (315 :: Int) <> omitNothing "tulpa" (Nothing :: Maybe Text)))
+-- "{\"agent\":\"Dale Cooper\",\"room\":315}"
 {-# INLINE object #-}
 object :: Fields -> Encoding
 object EmptyFields    = Encoding (encodeStaticAddr# "{}"# 2#)
 object (SomeFields e) = char7Encoding '{' <> e <> char7Encoding '}'
 
 -- | Wrap an 'Elems' sequence in @[...]@.
+--
+-- >>> encode (array (item ("Kan" :: Text) <> item (1958 :: Int) <> item True))
+-- "[\"Kan\",1958,true]"
 {-# INLINE array #-}
 array :: Elems -> Encoding
 array EmptyElems    = Encoding (encodeStaticAddr# "[]"# 2#)
@@ -696,7 +766,20 @@ instance ToJson Sci.Scientific where
 
 instance Fixed.HasResolution a => ToJson (Fixed.Fixed a) where
   {-# INLINE toEncoding #-}
-  toEncoding = scientificEncoding . realToFrac
+  toEncoding f@(Fixed.MkFixed raw) =
+    case exactPowerOf10 (Fixed.resolution f) of
+      Just e  -> scientificEncoding (Sci.scientific raw (negate e))
+      Nothing -> Encoding (BSB.string7 (Fixed.showFixed False f))
+    where
+      exactPowerOf10 :: Integer -> Maybe Int
+      exactPowerOf10 n
+        | n <= 0    = Nothing
+        | otherwise = go 0 n
+        where
+          go !k 1 = Just k
+          go !k m = case m `quotRem` 10 of
+            (q, 0) -> go (k + 1) q
+            _      -> Nothing
 
 instance ToJson T.Text where
   {-# INLINE toEncoding #-}
@@ -921,7 +1004,7 @@ instance ToJson Time.ZonedTime where
 
 instance ToJson Time.NominalDiffTime where
   {-# INLINE toEncoding #-}
-  toEncoding = scientificEncoding . realToFrac
+  toEncoding = toEncoding . Time.nominalDiffTimeToSeconds
 
 instance ToJson Time.TimeOfDay where
   {-# INLINE toEncoding #-}
@@ -929,7 +1012,7 @@ instance ToJson Time.TimeOfDay where
 
 instance ToJson Time.DiffTime where
   {-# INLINE toEncoding #-}
-  toEncoding = scientificEncoding . realToFrac
+  toEncoding dt = scientificEncoding (Sci.scientific (Time.diffTimeToPicoseconds dt) (-12))
 
 instance ToJson TimeCal.DayOfWeek where
   {-# INLINE toEncoding #-}

@@ -13,10 +13,12 @@ module Data.Talos.Error
   , formatPath
   ) where
 
+import Control.DeepSeq (NFData)
 import Control.Exception (Exception(..))
-import Data.Char (isAlphaNum)
+import Data.Char (ord)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
+import Numeric (showHex)
 
 -- | Errors detected during structural scan indexing and UTF-8 validation.
 data ScanError
@@ -24,7 +26,8 @@ data ScanError
   | UnescapedControlChar
   | InvalidUtf8
   | EmptyInput
-  deriving (Show, Eq, Generic)
+  | InputTooLarge
+  deriving (Show, Eq, Generic, NFData)
 
 instance Exception ScanError
 
@@ -32,7 +35,7 @@ instance Exception ScanError
 data PathSegment
   = PathKey !T.Text
   | PathIndex !Int
-  deriving (Show, Eq, Generic)
+  deriving (Show, Eq, Generic, NFData)
 
 -- | Errors produced by structural scan indexing or On-Demand / type-directed decoding.
 data JsonError
@@ -53,7 +56,7 @@ data JsonError
   | MaxDepthExceeded !Int
   | CustomError !T.Text
   | InPath ![PathSegment] !JsonError
-  deriving (Show, Eq, Generic)
+  deriving (Show, Eq, Generic, NFData)
 
 instance Exception JsonError where
   displayException err =
@@ -95,7 +98,7 @@ formatPath segs = "$" <> mconcat (map renderSeg segs)
       Just (c, r) -> isIdentStart c && T.all isIdentCont r
 
     isIdentStart c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-    isIdentCont c  = isAlphaNum c || c == '_'
+    isIdentCont c  = isIdentStart c || (c >= '0' && c <= '9')
 
     escapeKey = T.concatMap $ \c -> case c of
       '"'  -> "\\\""
@@ -103,4 +106,7 @@ formatPath segs = "$" <> mconcat (map renderSeg segs)
       '\n' -> "\\n"
       '\r' -> "\\r"
       '\t' -> "\\t"
-      _    -> T.singleton c
+      _ | ord c < 0x20 ->
+          let h = showHex (ord c) ""
+          in "\\u00" <> T.pack (if length h == 1 then '0' : h else h)
+        | otherwise -> T.singleton c

@@ -298,7 +298,7 @@ assertEq msg expected actual =
 -- verbatim so every line is compiled and type-checked.
 _readmeSnippetTypecheck :: (Event -> IO ()) -> IO ()
 _readmeSnippetTypecheck handleEvent = do
-  let ev = Move { x = 10, y = 25, label = Just "player-1" }
+  let ev = Move { x = 315, y = 253, label = Just "cooper" }
   let bytes = encode ev
   case decode @Event bytes of
     Right val -> print val
@@ -314,9 +314,9 @@ main = do
   verifyReadmeSync
 
   -- 1. QuickStart
-  let ev = Move { x = 10, y = 25, label = Just "player-1" }
+  let ev = Move { x = 315, y = 253, label = Just "cooper" }
       evBytes = encode ev
-  assertEq "QuickStart encode" "{\"Move\":{\"x\":10,\"y\":25,\"label\":\"player-1\"}}" evBytes
+  assertEq "QuickStart encode" "{\"Move\":{\"x\":315,\"y\":253,\"label\":\"cooper\"}}" evBytes
   assertEq "QuickStart decode" (Right ev) (decode @Event evBytes)
 
   -- 2. Custom Options + Generics (InternallyTagged)
@@ -330,51 +330,54 @@ main = do
   assertEq "TH decode" (Right mr) (decode @MyRecord (encode mr))
 
   -- 4. Type-level projections (TweetSummary)
-  let summaryBytes = "{\"retweet_count\":12,\"user\":{\"screen_name\":\"ada\"},\"source\":{\"app\":\"web\"},\"primaryTag\":[\"haskell\",\"simd\"],\"region\":{\"geo\":{\"country\":\"UK\"}}}"
+  let summaryBytes = "{\"retweet_count\":12,\"user\":{\"id\":315,\"screen_name\":\"cooper\",\"followers\":2530},\"source\":{\"app\":\"dictaphone\",\"version\":3},\"primaryTag\":[\"bluerose\",\"garmonbozia\",\"silencio\"],\"region\":{\"geo\":{\"country\":\"US\",\"city\":\"Twin Peaks\"}}}"
   assertEq "TweetSummary At/AtOpt/AtIndex/AtPath"
-    (Right (TweetSummary 12 (At "ada") (AtOpt (Just "web")) (AtIndex "haskell") (AtPath "UK")))
+    (Right (TweetSummary 12 (At "cooper") (AtOpt (Just "dictaphone")) (AtIndex "bluerose") (AtPath "US")))
     (decode @TweetSummary summaryBytes)
 
   -- 5. Streaming Folds & ObjectQuery over README JSON payload
   let bs :: BS.ByteString
       bs = TE.encodeUtf8 $ mconcat
         [ "{\"meta\":{\"api_version\":2,\"cursor\":\"eyJwYWdlIjoxfQ==\"},\"statuses\":["
-        , "{\"id\":101,\"retweet_count\":14,\"lang\":\"en\",\"text\":\"where my analytic engine heads at?\",\"user\":{\"id\":7,\"screen_name\":\"ada\",\"followers\":1200}},"
-        , "{\"id\":102,\"retweet_count\":82,\"lang\":\"en\",\"text\":\"you can just walk out\",\"user\":{\"id\":9,\"screen_name\":\"grace\",\"followers\":4500}},"
-        , "{\"id\":103,\"retweet_count\":5,\"lang\":\"ja\",\"text\":\"速い JSON\",\"user\":{\"id\":7,\"screen_name\":\"ada\",\"followers\":1200}}"
+        , "{\"id\":101,\"retweet_count\":42,\"lang\":\"en\",\"text\":\"Diane, 11:30 AM, February 24th. Entering the town of Twin Peaks.\",\"user\":{\"id\":315,\"screen_name\":\"cooper\",\"followers\":2530}},"
+        , "{\"id\":102,\"retweet_count\":95,\"lang\":\"en\",\"text\":\"my log has something to tell you about this JSON\",\"user\":{\"id\":108,\"screen_name\":\"loglady\",\"followers\":4300}},"
+        , "{\"id\":103,\"retweet_count\":18,\"lang\":\"en\",\"text\":\"the hallway on Ash Tree Lane is a quarter inch wider on the inside\",\"user\":{\"id\":55,\"screen_name\":\"zampano\",\"followers\":550}},"
+        , "{\"id\":104,\"retweet_count\":12,\"lang\":\"de\",\"text\":\"7 + 5 = 12\",\"user\":{\"id\":1781,\"screen_name\":\"kant\",\"followers\":1787}},"
+        , "{\"id\":105,\"retweet_count\":8,\"lang\":\"ja\",\"text\":\"すべての概念はKan拡張である\",\"user\":{\"id\":1971,\"screen_name\":\"maclane\",\"followers\":1958}}"
         , "]}"
         ]
 
   let ptrRes =
-        decodeStream (fromByteString bs) (atPointerText "/statuses/0/user/screen_name" decodeText)
-  assertEq "JSON Pointer" (Right ("ada" :: Text)) ptrRes
+        decodeStream bs (atPointerText "/statuses/0/user/screen_name" decodeText)
+  assertEq "JSON Pointer" (Right ("cooper" :: Text)) ptrRes
 
   assertEq "Streaming Fold stats"
-    (Right (3, Just (101.0 / 3.0), Just (Tweet 82 (At "grace") "you can just walk out")))
-    (decodeStream (fromByteString bs) decodeTweetStats)
+    (Right (5, Just 35.0, Just (Tweet 95 (At "loglady") "my log has something to tell you about this JSON")))
+    (decodeStream bs decodeTweetStats)
 
   assertEq "ObjectQuery + filterF"
-    (Right [ FlatTweet 7 "ada" Nothing 14 "where my analytic engine heads at?"
-           , FlatTweet 9 "grace" Nothing 82 "you can just walk out"
+    (Right [ FlatTweet 315 "cooper"  Nothing 42 "Diane, 11:30 AM, February 24th. Entering the town of Twin Peaks."
+           , FlatTweet 108 "loglady" Nothing 95 "my log has something to tell you about this JSON"
+           , FlatTweet 55  "zampano" Nothing 18 "the hallway on Ash Tree Lane is a quarter inch wider on the inside"
            ])
-    (decodeStream (fromByteString bs)
-      (foldField "statuses" flatTweetDecoder (filterF (\t -> ftRetweets t >= 10) toListF)))
+    (decodeStream bs
+      (foldField "statuses" flatTweetDecoder (filterF (\t -> ftRetweets t >= 15) toListF)))
 
   -- 6. Effectful DecoderT + ObjectQueryT + FoldM (cross-document ref resolution)
-  let catalog = M.fromList [(42, "Mechanical Keyboard"), (99, "USB-C Hub")]
+  let catalog = M.fromList [(42, "Cherry Pie"), (99, "Damn Fine Coffee")]
       ordersJson = "{\"meta\":{\"ignored\":true},\"orders\":[{\"id\":1,\"product_id\":42,\"qty\":2},{\"id\":2,\"product_id\":99,\"qty\":1}]}"
   assertEq "DecoderT ReaderT ref resolution"
-    (Right (Right [Order 1 "Mechanical Keyboard" 2, Order 2 "USB-C Hub" 1]))
-    (runReaderT (decodeStreamT (fromByteString ordersJson) decodeOrders) catalog)
+    (Right (Right [Order 1 "Cherry Pie" 2, Order 2 "Damn Fine Coffee" 1]))
+    (runReaderT (decodeStreamT ordersJson decodeOrders) catalog)
 
   -- 7. QualifiedDo Fields / Elems encoding
-  let u1 = User 7 "ada" (Just "compiler pioneer")
-      u2 = User 9 "grace" Nothing
+  let u1 = User 315 "cooper" (Just "special agent")
+      u2 = User 108 "loglady" Nothing
   assertEq "QualifiedDo object with Just"
-    "{\"id\":7,\"screen_name\":\"ada\",\"bio\":\"compiler pioneer\"}"
+    "{\"id\":315,\"screen_name\":\"cooper\",\"bio\":\"special agent\"}"
     (encode u1)
   assertEq "QualifiedDo object with Nothing"
-    "{\"id\":9,\"screen_name\":\"grace\"}"
+    "{\"id\":108,\"screen_name\":\"loglady\"}"
     (encode u2)
   assertEq "QualifiedDo array"
     "[1,\"ok\",true]"

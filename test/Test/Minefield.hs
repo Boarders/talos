@@ -16,10 +16,11 @@ import Control.Exception (SomeException, evaluate, try)
 import qualified Data.ByteString as BS
 import Data.Either (isLeft)
 import Data.Talos
-import Data.Talos.Internal.Scan (indexBuffer, readStructuralOffset, StructuralIndex(..))
+import Data.Talos.Internal.Scan (indexBuffer)
 import Data.Talos.OnDemand (runDecoder)
 import Data.List (isPrefixOf, sort)
 import System.Directory (doesDirectoryExist, listDirectory)
+import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertEqual, assertFailure, testCase)
@@ -38,7 +39,14 @@ minefieldTests :: IO TestTree
 minefieldTests = do
   exists <- doesDirectoryExist corpusDir
   if not exists
-    then pure $ testGroup "JSONTestSuite (skipped: external reference/JSONTestSuite not present)" []
+    then do
+      mCi <- lookupEnv "CI"
+      case mCi of
+        Just "true" ->
+          pure $ testCase "JSONTestSuite corpus present in CI" $
+            assertFailure ("CI=true but " ++ corpusDir ++ " is missing")
+        _ ->
+          pure $ testGroup "JSONTestSuite (skipped: external reference/JSONTestSuite not present)" []
     else do
       files <- sort <$> listDirectory corpusDir
       let yFiles = filter ("y_" `isPrefixOf`) files

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0.0 — 2026-12-22
+
+### Breaking
+* `decodeStream`, `decodeStreamT`, `decodeManyStream`, `foldMany`, and `foldManyF` now take strict `ByteString` directly (use `*Padded` variants for pre-padded `PaddedBuffer`).
+* `atField`, `atFieldT`, `foldField`, and `foldFieldM` now take `Text` keys (use `*Utf8` variants for pre-encoded UTF-8 `ByteString`).
+* `decodeRawJson` now validates RFC 8259 syntax (`decodeRawJsonUnchecked` for lazy skipping; `mkRawJson` smart constructor).
+* Added `InputTooLarge` to `ScanError` for inputs exceeding the ~4 GiB structural index limit.
+
+### Fixes & Improvements
+* Fixed `< 4`-token block UB and `0xFF` lookup-table bug in the scanner / `-f+c-simd`, and worked around GHC 10 `-g2` build failures on `shuffleWord8X16#`.
+* Hardened `skipValue`, escaped skipped keys, `ObjectQuery`/`ObjectQueryT`, `MaxDepthExceeded` reporting, `rejectDuplicateKeys` on tagged sums, TH deriving (phantom/HKD types & tag-collision checks), and `camelToSnake` acronyms.
+* Preserved `-0.0` in `Double`, added exact binary32 `decodeFloat32` (`FromJson Float`), exact decimal encoding for `Fixed`/`NominalDiffTime`/`DiffTime`, RFC 3339 timezone offsets in `FromJsonKey UTCTime`, and O(N) huge-exponent handling in `decodeScientific`.
+* Fixed O(N²) carry concatenation and zero-consuming decoder loops in `Data.Talos.Stream`, added `feedNdjsonChunkBounded` and direct batch folding in `foldNdjsonSource`, and optimized `prettyFormatJson` and `readPaddedFile`.
+* Added `decodeTextCopy` (avoids pinning large/NDJSON buffers), `MonadFail` for `Decoder`/`DecoderT`, `NFData` instances across public types, `InvalidUtf8` offset diagnostics, `DecoderT` parity helpers, and Haddock doctests.
+
 ## 0.1.0.0 — 2026-12-18
 
 * Initial release for GHC >= 10.0 (`0BSD`).

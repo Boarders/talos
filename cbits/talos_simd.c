@@ -86,16 +86,17 @@ static inline int64_t talos_write_bit_indexes(
     uint64_t bits) {
   if (bits == 0ULL) return out_idx;
   int64_t cnt = (int64_t)__builtin_popcountll(bits);
-  /* Unrolled tzcnt loop: writes at least 4 slots (caller guarantees >= 64 slack). */
   uint64_t b = bits;
-  dst[out_idx + 0] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
-  dst[out_idx + 1] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
-  dst[out_idx + 2] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
-  dst[out_idx + 3] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
-  if (cnt <= 4) {
-    return out_idx + cnt;
+  int64_t i = out_idx;
+  /* Only run the 4-way unrolled path when at least 4 bits are set so
+   * __builtin_ctzll(0) (undefined behavior) can never be invoked. */
+  if (cnt >= 4) {
+    dst[i + 0] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
+    dst[i + 1] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
+    dst[i + 2] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
+    dst[i + 3] = base + (uint32_t)__builtin_ctzll(b); b &= b - 1;
+    i += 4;
   }
-  int64_t i = out_idx + 4;
   while (b != 0ULL) {
     dst[i++] = base + (uint32_t)__builtin_ctzll(b);
     b &= b - 1;
@@ -202,8 +203,9 @@ static inline uint8x16_t neon_utf8_check_chunk(
 }
 
 int64_t talos_scan_simd(const uint8_t *src, int64_t padded_len, uint32_t *dst) {
+  if (padded_len < 0 || padded_len > 0xFFFF0000LL) return -5;
   static const uint8_t op_tbl_bytes[16] = {
-    0xFF, 0, ',', ':', 0, '[', ']', '{', '}', 0, 0, 0, 0, 0, 0, 0
+    0x10, 0, ',', ':', 0, '[', ']', '{', '}', 0, 0, 0, 0, 0, 0, 0
   };
   static const uint8_t ws_tbl_bytes[16] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0, 0
@@ -358,7 +360,7 @@ static inline uint64_t x86_movemask4(__m128i m0, __m128i m1, __m128i m2, __m128i
 __attribute__((target("ssse3")))
 static int64_t talos_scan_ssse3(const uint8_t *src, int64_t padded_len, uint32_t *dst) {
   static const uint8_t op_tbl_bytes[16] = {
-    0xFF, 0, ',', ':', 0, '[', ']', '{', '}', 0, 0, 0, 0, 0, 0, 0
+    0x10, 0, ',', ':', 0, '[', ']', '{', '}', 0, 0, 0, 0, 0, 0, 0
   };
   static const uint8_t ws_tbl_bytes[16] = {
     ' ', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -494,7 +496,7 @@ static inline __m256i avx2_utf8_check_chunk(
 __attribute__((target("avx2,pclmul,popcnt")))
 static int64_t talos_scan_avx2(const uint8_t *src, int64_t padded_len, uint32_t *dst) {
   static const uint8_t op_tbl_bytes[16] = {
-    0xFF, 0, ',', ':', 0, '[', ']', '{', '}', 0, 0, 0, 0, 0, 0, 0
+    0x10, 0, ',', ':', 0, '[', ']', '{', '}', 0, 0, 0, 0, 0, 0, 0
   };
   static const uint8_t ws_tbl_bytes[16] = {
     ' ', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -691,6 +693,7 @@ static int64_t talos_scan_sse2(const uint8_t *src, int64_t padded_len, uint32_t 
 }
 
 int64_t talos_scan_simd(const uint8_t *src, int64_t padded_len, uint32_t *dst) {
+  if (padded_len < 0 || padded_len > 0xFFFF0000LL) return -5;
   if (__builtin_cpu_supports("avx2") &&
       __builtin_cpu_supports("pclmul") &&
       __builtin_cpu_supports("popcnt")) {
@@ -733,6 +736,7 @@ static int talos_utf8_dfa_step(int st, uint8_t b) {
 }
 
 int64_t talos_scan_simd(const uint8_t *src, int64_t padded_len, uint32_t *dst) {
+  if (padded_len < 0 || padded_len > 0xFFFF0000LL) return -5;
   uint64_t next_is_esc     = 0ULL;
   uint64_t prev_outside    = ~0ULL;
   uint64_t prev_scalar_end = 1ULL;

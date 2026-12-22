@@ -25,7 +25,7 @@ module Data.Talos.Internal.Scan
   ) where
 
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Data.Talos.Error (ScanError)
+import Data.Talos.Error (ScanError(..))
 import Data.Talos.Internal.Buffer (PaddedBuffer(..))
 import Data.Talos.Internal.Scan.BitLogic (StructuralIndex(..))
 import Data.Talos.Internal.Scan.Simd (simdAvailable, scanSimdInto)
@@ -66,6 +66,10 @@ newScanWorkspace initialBytes = do
   buf <- allocScratch cap
   ScanWorkspace <$> newIORef buf
 
+-- | Maximum supported padded buffer length (fits safely in 32-bit structural offsets).
+maxScanBufferBytes :: Int
+maxScanBufferBytes = 0xFFFF0000
+
 -- | Run structural scan indexing into a reusable 'ScanWorkspace' (grows automatically if needed).
 --
 -- Note: the returned 'StructuralIndex' shares the workspace's backing array, so
@@ -75,28 +79,32 @@ indexBufferWith
   -> ScanWorkspace
   -> PaddedBuffer
   -> IO (Either ScanError StructuralIndex)
-indexBufferWith backend (ScanWorkspace ref) pb@(PaddedBuffer _ _ padded) = do
-  let !needed = padded + 256
-  sb <- readIORef ref
-  ScratchBuf _ mba <-
-    if sbCapacity sb >= needed
-      then pure sb
-      else do
-        let !newCap = max needed (sbCapacity sb * 2)
-        sb' <- allocScratch newCap
-        writeIORef ref sb'
-        pure sb'
-  case backend of
-    SimdBackend -> scanSimdInto pb mba
-    SwarBackend -> scanSwarInto pb mba
+indexBufferWith backend (ScanWorkspace ref) pb@(PaddedBuffer _ _ padded)
+  | padded > maxScanBufferBytes = pure (Left InputTooLarge)
+  | otherwise = do
+      let !needed = padded + 256
+      sb <- readIORef ref
+      ScratchBuf _ mba <-
+        if sbCapacity sb >= needed
+          then pure sb
+          else do
+            let !newCap = max needed (sbCapacity sb * 2)
+            sb' <- allocScratch newCap
+            writeIORef ref sb'
+            pure sb'
+      case backend of
+        SimdBackend -> scanSimdInto pb mba
+        SwarBackend -> scanSwarInto pb mba
 
 -- | Pure, self-contained structural scan indexing (allocates a fresh immutable 'StructuralIndex').
 indexBuffer :: ScanBackend -> PaddedBuffer -> Either ScanError StructuralIndex
-indexBuffer backend pb@(PaddedBuffer _ _ padded) = unsafeDupablePerformIO $ do
-  ScratchBuf _ mba <- allocScratch (padded + 256)
-  case backend of
-    SimdBackend -> scanSimdInto pb mba
-    SwarBackend -> scanSwarInto pb mba
+indexBuffer backend pb@(PaddedBuffer _ _ padded)
+  | padded > maxScanBufferBytes = Left InputTooLarge
+  | otherwise = unsafeDupablePerformIO $ do
+      ScratchBuf _ mba <- allocScratch (padded + 256)
+      case backend of
+        SimdBackend -> scanSimdInto pb mba
+        SwarBackend -> scanSwarInto pb mba
 
 -- | Read the @i@-th structural byte offset from a 'StructuralIndex'.
 {-# INLINE readStructuralOffset #-}

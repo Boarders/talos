@@ -12,12 +12,14 @@ module Test.Properties.RoundTrip
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BSB
 import qualified Data.ByteString.Lazy as LBS
+import Data.Functor.Identity (Identity(..))
 import Data.Int (Int64)
 import Data.Talos
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.Generics (Generic)
 import Hedgehog (Property, forAll, property, withTests, (===))
+import qualified Hedgehog as H
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Test.Generators
@@ -154,8 +156,7 @@ prop_ondemand_atField_projection = withTests 250 $ property $ do
 
   let obj = JValObject (beforePairs ++ [(targetKey, targetVal)] ++ afterPairs)
   encoded <- forAll (genMinefieldEncoded obj)
-  let pb = fromByteString encoded
-  decodeStream pb (atField (TE.encodeUtf8 targetKey) decodeValue) === Right targetVal
+  decodeStream encoded (atField targetKey decodeValue) === Right targetVal
 
 -- | Nail down `skipValue` semantics:
 -- 1. Skips arbitrary deeply nested valid subtrees cleanly and lands on the
@@ -170,7 +171,7 @@ prop_skipValue_semantics = withTests 200 $ property $ do
   -- Part A: skipValue inside an array skips `skipped` and decodes `target`
   arrBytes <- forAll (genMinefieldEncoded (JValArray [skipped, target]))
   let decSecond = runArraySeq (arrayElem skipValue *> arrayElem decodeValue)
-  decodeStream (fromByteString arrBytes) decSecond === Right target
+  decodeStream arrBytes decSecond === Right target
 
   -- Part B: Documented On-Demand lazy-skip semantics vs strict JsonValue decode
   badSkipped <- forAll $ Gen.element
@@ -182,11 +183,41 @@ prop_skipValue_semantics = withTests 200 $ property $ do
     ]
   let lazyDoc = "{\"ignored\":" <> badSkipped <> ",\"target\":" <> encodeValue target <> "}"
   -- On-Demand atField skips "ignored" lazily and extracts "target":
-  decodeStream (fromByteString lazyDoc) (atField "target" decodeValue) === Right target
+  decodeStream lazyDoc (atField "target" decodeValue) === Right target
   -- Full DOM decode strictly validates every visited value and rejects:
   case decode @JsonValue lazyDoc of
     Left _  -> pure ()
-    Right v -> error ("Expected strict JsonValue decode to reject " ++ show lazyDoc ++ ", got " ++ show v)
+    Right v -> H.annotate ("Expected strict JsonValue decode to reject " ++ show lazyDoc ++ ", got " ++ show v) >> H.failure
+
+-- | Adversarial tests for skipValue, decodeRawJson, and invalid escaped keys:
+-- 1. skipValue & decodeRawJson MUST reject bare punctuation and mismatched brackets
+--    (including depth > 64 spill stack!).
+-- 2. decodeRawJson MUST reject invalid scalars/escapes inside skipped values
+--    (unlike decodeRawJsonUnchecked).
+-- 3. Invalid escaped object keys MUST be rejected even when skipped in atField,
+--    ObjectQuery, Generic, TH, and Trans.
+prop_skipValue_rawJson_and_invalid_escaped_keys :: Property
+prop_skipValue_rawJson_and_invalid_escaped_keys = withTests 200 $ property $ do
+  badPunct <- forAll $ Gen.element
+    [ ",", ":", "]", "}"
+    , "[}", "{]", "{\"a\":[1,2}}"
+    , BS.replicate 70 0x5B <> BS.replicate 69 0x5D <> "}"
+    , BS.replicate 70 0x7B <> BS.replicate 69 0x7D <> "]"
+    ]
+  H.assert (case decodeStream badPunct skipValue of { Left _ -> True; Right _ -> False })
+  H.assert (case decodeStream badPunct decodeRawJson of { Left _ -> True; Right _ -> False })
+  H.assert (case mkRawJson badPunct of { Left _ -> True; Right _ -> False })
+
+  badScalar <- forAll $ Gen.element
+    [ "01", "tru", "undefined", "{\"a\":01}", "[1,2,tru]", "\"\\z\"", "\"\\uD800\"" ]
+  H.assert (case decodeStream badScalar decodeRawJson of { Left _ -> True; Right _ -> False })
+  H.assert (case mkRawJson badScalar of { Left _ -> True; Right _ -> False })
+
+  badKey <- forAll $ Gen.element ["\\z", "\\uD800", "\\u12", "\\uDC00", "\\x41"]
+  let doc = "{\"" <> badKey <> "\":1,\"target\":42}"
+  H.assert (case decodeStream doc (atField "target" decodeInt64) of { Left (InvalidString _) -> True; _ -> False })
+  H.assert (case decodeStream doc (runObjectQuery (field @Int64 "target")) of { Left (InvalidString _) -> True; _ -> False })
+  H.assert (case runIdentity (decodeStreamT doc (atFieldT "target" (liftDecoder decodeInt64))) of { Left (InvalidString _) -> True; _ -> False })
 
 roundTripTests :: TestTree
 roundTripTests = testGroup "Round-Trip, Strings & On-Demand Projection"
@@ -196,4 +227,5 @@ roundTripTests = testGroup "Round-Trip, Strings & On-Demand Projection"
   , testProperty "zero-copy vs all-\\uXXXX escaped string equivalence"     prop_zerocopy_vs_escaped_string
   , testProperty "On-Demand atField / skipValue projection law"            prop_ondemand_atField_projection
   , testProperty "skipValue cursor precision & On-Demand lazy-skip model"  prop_skipValue_semantics
+  , testProperty "skipValue, decodeRawJson & invalid escaped key safety"   prop_skipValue_rawJson_and_invalid_escaped_keys
   ]

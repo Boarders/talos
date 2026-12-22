@@ -13,7 +13,7 @@ module Test.Properties.InstancesAndErrors
   ( instancesAndErrorsTests
   ) where
 
-import Control.Exception (SomeException, displayException, evaluate, throwIO, try)
+import Control.Exception (SomeException, bracket, displayException, evaluate, throwIO, try)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (ReaderT, ask, runReaderT)
@@ -55,7 +55,7 @@ import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Numeric.Natural (Natural)
-import System.Directory (removeFile)
+import System.Directory (getTemporaryDirectory, removeFile)
 import System.IO (IOMode(..), hClose, openTempFile, withBinaryFile)
 import Test.Generators (genAdversarialBytes, genJsonValue, genMinefieldEncoded, genMinefieldText)
 import Test.Tasty (TestTree, testGroup)
@@ -247,20 +247,28 @@ instanceMatrixTests = testGroup "Unified Instance Round-Trip Matrix"
   , mkRoundTripProp "Time.TimeOfDay"     genTimeOfDay
   , mkRoundTripProp "Time.LocalTime"     genLocalTime
   , mkRoundTripProp "Time.UTCTime"       genUTCTime
-  , mkRoundTripProp "Time.NominalDiffTime" (realToFrac <$> Gen.int (Range.linear (-100000) 100000) :: Gen Time.NominalDiffTime)
-  , mkRoundTripProp "Time.DiffTime"      (realToFrac <$> Gen.int (Range.linear (-100000) 100000) :: Gen Time.DiffTime)
+  , mkRoundTripProp "Time.NominalDiffTime"
+      (Time.secondsToNominalDiffTime . Fixed.MkFixed <$> Gen.integral (Range.linear (-10^(20 :: Int)) (10^(20 :: Int))))
+  , mkRoundTripProp "Time.DiffTime"
+      (Time.picosecondsToDiffTime <$> Gen.integral (Range.linear (-10^(20 :: Int)) (10^(20 :: Int))))
   , mkRoundTripProp "Time.DayOfWeek"     genDayOfWeek
   , mkRoundTripProp "At \"k\" Text"      (At @"k" <$> genSafeText)
   , testProperty "JsonValue lossless Scientific round-trip beyond IEEE-754 Double" . withTests 200 . property $ do
       jv <- forAll genLosslessJsonValue
       decode (encode jv) === Right jv
       decode (encodePretty jv) === Right jv
-  , testCase "UTCTime decodes ISO-8601 timezone offsets (+05:30, -08:00, +00:00, Z) & subseconds" $ do
+  , testCase "UTCTime & FromJsonKey UTCTime decode ISO-8601 timezone offsets (+05:30, -08:00, +00:00, Z) & subseconds" $ do
       let expected = Time.UTCTime (Time.fromGregorian 2024 2 29) (Time.timeOfDayToTime (Time.TimeOfDay 12 34 56.123456))
       assertEqual "Z"      (Right expected) (decode @Time.UTCTime "\"2024-02-29T12:34:56.123456Z\"")
       assertEqual "+00:00" (Right expected) (decode @Time.UTCTime "\"2024-02-29T12:34:56.123456+00:00\"")
       assertEqual "+05:30" (Right expected) (decode @Time.UTCTime "\"2024-02-29T18:04:56.123456+05:30\"")
       assertEqual "-08:00" (Right expected) (decode @Time.UTCTime "\"2024-02-29T04:34:56.123456-08:00\"")
+      assertEqual "Map UTCTime key +05:30"
+        (Right (M.singleton expected (1 :: Int)))
+        (decode @(M.Map Time.UTCTime Int) "{\"2024-02-29T18:04:56.123456+05:30\":1}")
+      assertEqual "Map UTCTime key -08:00"
+        (Right (M.singleton expected (2 :: Int)))
+        (decode @(M.Map Time.UTCTime Int) "{\"2024-02-29T04:34:56.123456-08:00\":2}")
   , testProperty "prettyFormatJson & encodePrettyWith preserve semantics & totality across PrettyConfig" . withTests 250 . property $ do
       indent <- forAll (Gen.int (Range.linear (-2) 8))
       spCol  <- forAll Gen.bool
@@ -325,47 +333,51 @@ dslAndIoTests = testGroup "Fields/Elems QualifiedDo DSL, Exception & General I/O
 
   , testCase "decodeFile / encodeFile / decodeHandle / encodeHandle / decodeSource / encodeToSink / NDJSON" $ do
       let payload = [ManualUser 1 "ada" (Just "pioneer") ["a"], ManualUser 2 "grace" Nothing ["b", "c"]]
-      (fp, h) <- openTempFile "/tmp" "talos-io-test.json"
-      hClose h
-      encodeFile fp payload
-      rFile <- decodeFile @[ManualUser] fp
-      assertEqual "decodeFile . encodeFile" (Right payload) rFile
+      tmpDir <- getTemporaryDirectory
+      bracket
+        (do (fp, h) <- openTempFile tmpDir "talos-io-test.json"
+            hClose h
+            pure fp)
+        removeFile
+        $ \fp -> do
+          encodeFile fp payload
+          rFile <- decodeFile @[ManualUser] fp
+          assertEqual "decodeFile . encodeFile" (Right payload) rFile
 
-      rHandle <- withBinaryFile fp ReadMode (decodeHandle @[ManualUser])
-      assertEqual "decodeHandle" (Right payload) rHandle
+          rHandle <- withBinaryFile fp ReadMode (decodeHandle @[ManualUser])
+          assertEqual "decodeHandle" (Right payload) rHandle
 
-      -- Transport-agnostic sink + chunked pull source (simulating Socket.sendAll / Socket.recv)
-      chunksRef <- newIORef ([] :: [BS.ByteString])
-      encodeToSink (\c -> modifyIORef' chunksRef (++ [c])) payload
-      -- Re-slice into tiny 7-byte chunks to stress multi-chunk reassembly
-      raw <- BS.concat <$> readIORef chunksRef
-      let tinyChunks = goSlice raw
-          goSlice b | BS.null b = []
-                    | otherwise = let (x, y) = BS.splitAt 7 b in x : goSlice y
-      pullRef <- newIORef tinyChunks
-      let pull = do
-            xs <- readIORef pullRef
-            case xs of
-              []     -> pure BS.empty
-              (c:cs) -> writeIORef pullRef cs >> pure c
-      rSrc <- decodeSource @[ManualUser] pull
-      assertEqual "decodeSource . encodeToSink" (Right payload) rSrc
+          -- Transport-agnostic sink + chunked pull source (simulating Socket.sendAll / Socket.recv)
+          chunksRef <- newIORef ([] :: [BS.ByteString])
+          encodeToSink (\c -> modifyIORef' chunksRef (++ [c])) payload
+          -- Re-slice into tiny 7-byte chunks to stress multi-chunk reassembly
+          raw <- BS.concat <$> readIORef chunksRef
+          let tinyChunks = goSlice raw
+              goSlice b | BS.null b = []
+                        | otherwise = let (x, y) = BS.splitAt 7 b in x : goSlice y
+          pullRef <- newIORef tinyChunks
+          let pull = do
+                xs <- readIORef pullRef
+                case xs of
+                  []     -> pure BS.empty
+                  (c:cs) -> writeIORef pullRef cs >> pure c
+          rSrc <- decodeSource @[ManualUser] pull
+          assertEqual "decodeSource . encodeToSink" (Right payload) rSrc
 
-      -- NDJSON encodeMany / encodeNdjsonFile / foldNdjsonSourceF
-      let ndBytes = encodeMany payload
-      encodeNdjsonFile fp payload
-      rNdFile <- foldNdjsonFileF fp (decodeJson @ManualUser) (sumByF muId)
-      assertEqual "foldNdjsonFileF . encodeNdjsonFile" (Right 3) rNdFile
+          -- NDJSON encodeMany / encodeNdjsonFile / foldNdjsonSourceF
+          let ndBytes = encodeMany payload
+          encodeNdjsonFile fp payload
+          rNdFile <- foldNdjsonFileF fp (decodeJson @ManualUser) (sumByF muId)
+          assertEqual "foldNdjsonFileF . encodeNdjsonFile" (Right 3) rNdFile
 
-      ndPullRef <- newIORef (goSlice ndBytes)
-      let pullNd = do
-            xs <- readIORef ndPullRef
-            case xs of
-              []     -> pure BS.empty
-              (c:cs) -> writeIORef ndPullRef cs >> pure c
-      rNdSrc <- foldNdjsonSourceF pullNd (decodeJson @ManualUser) ((,) <$> lengthF <*> sumByF muId)
-      assertEqual "foldNdjsonSourceF" (Right (2, 3)) rNdSrc
-      removeFile fp
+          ndPullRef <- newIORef (goSlice ndBytes)
+          let pullNd = do
+                xs <- readIORef ndPullRef
+                case xs of
+                  []     -> pure BS.empty
+                  (c:cs) -> writeIORef ndPullRef cs >> pure c
+          rNdSrc <- foldNdjsonSourceF pullNd (decodeJson @ManualUser) ((,) <$> lengthF <*> sumByF muId)
+          assertEqual "foldNdjsonSourceF" (Right (2, 3)) rNdSrc
 
   , testCase "Exception JsonError throwIO / try / displayException" $ do
       let err = InPath [PathKey "users", PathIndex 3, PathKey "age"] (ExpectedType "Int64" 42)
@@ -487,7 +499,7 @@ errorPathTests = testGroup "Zero-Cost Error Path Breadcrumbs"
             (,) <$> fieldPath @Int64 ["bad key", "score"]
                 <*> field @T.Text "name"
           js = "{\"items\":[{\"name\":\"x\",\"bad key\":{\"score\":true}}]}"
-      case decodeStream (fromByteString js) (foldField "items" itemQ toListF) of
+      case decodeStream js (foldField "items" itemQ toListF) of
         Left err -> do
           let (segs, _) = unwrapErrorPath err
           assertEqual "ObjectQuery + foldField path"
@@ -502,7 +514,7 @@ errorPathTests = testGroup "Zero-Cost Error Path Breadcrumbs"
       sh   <- forAll genShape
       path <- forAll (genLeafPath sh)
       let mutatedJson = encode (encodeMutated path sh)
-      case decodeStream (fromByteString mutatedJson) (shapeDecoder sh) of
+      case decodeStream mutatedJson (shapeDecoder sh) of
         Left err -> do
           let (gotPath, _) = unwrapErrorPath err
           gotPath === path
@@ -532,10 +544,10 @@ transTests = testGroup "Effectful DecoderT, ObjectQueryT & FoldM"
           badJs = "{\"orders\":[{\"id\":1,\"ref\":99}]}"
       assertEqual "resolved orders"
         (Right (Right [(1, "Widget", 3), (2, "Gadget", 1)]))
-        (runReaderT (decodeStreamT (fromByteString okJs) dec) catalog)
+        (runReaderT (decodeStreamT okJs dec) catalog)
       assertEqual "unresolved ref aborts in base monad"
         (Left "missing ref 99")
-        (runReaderT (decodeStreamT (fromByteString badJs) dec) catalog)
+        (runReaderT (decodeStreamT badJs dec) catalog)
 
   , testCase "IO FoldM composes mapM_F sink with pure generalizeFold stats in one pass" $ do
       seenRef <- newIORef ([] :: [Int64])
@@ -556,7 +568,7 @@ transTests = testGroup "Effectful DecoderT, ObjectQueryT & FoldM"
                 <*> fieldWithT "b" (do
                       m <- liftDecoder (decodeJson @Int64)
                       lift [m, m + 1])
-          res = decodeStreamT (fromByteString "{\"a\":2,\"b\":5}") q
+          res = decodeStreamT "{\"a\":2,\"b\":5}" q
       assertEqual "all 4 nondeterministic branches preserved cleanly"
         [Right (2, 5), Right (2, 6), Right (20, 5), Right (20, 6)]
         res
@@ -565,7 +577,7 @@ transTests = testGroup "Effectful DecoderT, ObjectQueryT & FoldM"
       let q = runObjectQueryT $
             fieldPathWithT ["meta", "count"] (liftDecoder (decodeJson @Int64))
           js = "{\"rows\":[{\"meta\":{\"count\":1}},{\"meta\":{\"count\":\"oops\"}}]}"
-          res = decodeStreamT (fromByteString js) (foldFieldM "rows" q (generalizeFold toListF)) :: Either () (Either JsonError [Int64])
+          res = decodeStreamT js (foldFieldM "rows" q (generalizeFold toListF)) :: Either () (Either JsonError [Int64])
       case res of
         Right (Left err) ->
           assertEqual "exact path in DecoderT"

@@ -126,7 +126,7 @@ eitherDecodeAeson bs =
 -- (for use with 'Talos.locateJsonError' / 'Talos.formatJsonErrorWith').
 eitherDecodeAesonDetailed :: Aeson.FromJSON a => BS.ByteString -> Either Talos.JsonError a
 eitherDecodeAesonDetailed bs =
-  case Talos.decodeStream (Talos.fromByteString bs) decodeAesonValue of
+  case Talos.decodeStream bs decodeAesonValue of
     Left err  -> Left err
     Right val -> case AesonTypes.parseEither Aeson.parseJSON val of
       Left msg -> Left (Talos.CustomError (T.pack msg))
@@ -191,15 +191,35 @@ instance Talos.ToJson a => Aeson.ToJSON (ViaTalos a) where
   {-# INLINE toEncoding #-}
   toEncoding = toAesonEncoding . Talos.toEncoding . unViaTalos
   toJSON (ViaTalos a) =
-    case Talos.decodeStream (Talos.fromByteString (Talos.encode a)) decodeAesonValue of
-      Right v -> v
-      Left _  -> Aeson.Null
+    case Talos.decodeStreamWithMaxDepth maxBound (Talos.encode a) decodeAesonValue of
+      Right v  -> v
+      Left err -> error ("ViaTalos.toJSON: internal decode error on encoded JSON: " ++ show err)
 
 instance Talos.FromJson a => Aeson.FromJSON (ViaTalos a) where
   parseJSON v =
-    case Talos.decode (Talos.encode (encodeAesonValue v)) of
+    case Talos.decode (Talos.encode (encodeAesonValueExactInts v)) of
       Right a  -> pure (ViaTalos a)
       Left err -> fail (show err)
+
+-- | Like 'encodeAesonValue', but emits exact integer 'Sci.Scientific' values
+-- with @0 <= base10Exponent <= 1000@ as plain decimal integers (rather than
+-- scientific notation like @1e25@) so 'ViaTalos' 'Integer' / 'Numeric.Natural.Natural'
+-- instances round-trip large integers (>= 10^20) seamlessly while remaining
+-- bounded against hostile huge-exponent inputs.
+encodeAesonValueExactInts :: Aeson.Value -> Talos.Encoding
+encodeAesonValueExactInts = \case
+  Aeson.Null     -> TalosEnc.nullEncoding
+  Aeson.Bool b   -> TalosEnc.boolEncoding b
+  Aeson.Number s
+    | let !e = Sci.base10Exponent s
+    , e >= 0 && e <= 1000 ->
+        TalosEnc.integerEncoding (Sci.coefficient s * (10 ^ e))
+    | otherwise -> TalosEnc.scientificEncoding s
+  Aeson.String t -> TalosEnc.textEncoding t
+  Aeson.Array v  -> TalosEnc.foldableEncoding encodeAesonValueExactInts v
+  Aeson.Object m ->
+    TalosEnc.objectPairsEncoding
+      [(AesonKey.toText k, encodeAesonValueExactInts v) | (k, v) <- KM.toList m]
 
 --------------------------------------------------------------------------------
 -- JsonValue <-> Aeson.Value conversions

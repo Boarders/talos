@@ -27,23 +27,41 @@
 --       rep = D.Err (Just (errCode loc)) (errTitle loc) [(pos, D.This (errLabel loc))] hints
 --   in D.addReport (D.addFile D.def path (T.unpack src)) rep
 -- @
+--
+-- === Sample JSON used in examples below
+--
+-- >>> let broken = "{\"lodge\":{\"owls\":what}}"
 module Data.Talos.Diagnostic
   ( ErrorLocation(..)
   , locateJsonError
+  , locateJsonErrorPadded
   , FormatOptions(..)
   , defaultFormatOptions
   , ansiFormatOptions
   , asciiFormatOptions
   , formatJsonError
+  , formatJsonErrorPadded
   , formatJsonErrorWith
+  , formatJsonErrorWithPadded
   ) where
 
+import Control.DeepSeq (NFData)
+import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import Data.Talos.Error
   ( JsonError(..), PathSegment(..), ScanError(..), formatPath, unwrapErrorPath )
+import Data.Talos.Internal.Buffer (PaddedBuffer, bufferToByteString)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
+import GHC.Generics (Generic)
+
+-- $setup
+-- >>> :set -XOverloadedStrings -XTypeApplications
+-- >>> import Data.Talos.Decode (decode)
+-- >>> import Data.Talos.Diagnostic
+-- >>> import Data.Talos.Value (JsonValue)
+-- >>> import qualified Data.Text as T
 
 -- | Structured, cold-computed location & metadata for a 'JsonError'.
 -- Suitable for JSON APIs, LSP diagnostics, or feeding directly into @diagnose@.
@@ -57,14 +75,18 @@ data ErrorLocation = ErrorLocation
   , errTitle      :: !T.Text          -- ^ concise top-level error title
   , errLabel      :: !T.Text          -- ^ inline caret label
   , errHint       :: !(Maybe T.Text)  -- ^ optional actionable hint
-  } deriving (Show, Eq)
+  } deriving (Show, Eq, Generic)
+
+instance NFData ErrorLocation
 
 -- | Rendering options for 'formatJsonErrorWith'.
 data FormatOptions = FormatOptions
   { fmtUseUnicode :: !Bool -- ^ Use Unicode box-drawing (@╭─│╰@) vs ASCII (@+-|@)
   , fmtUseColor   :: !Bool -- ^ Emit ANSI SGR color escape codes
   , fmtContextWin :: !Int  -- ^ Max characters shown per line (windows huge minified lines)
-  } deriving (Show, Eq)
+  } deriving (Show, Eq, Generic)
+
+instance NFData FormatOptions
 
 -- | Default formatter: Unicode box-drawing, plain text (no ANSI escapes), 80-char window.
 defaultFormatOptions :: FormatOptions
@@ -84,6 +106,11 @@ asciiFormatOptions = defaultFormatOptions { fmtUseUnicode = False }
 
 -- | Compute 1-based @(line, col)@, span length, code, and hint from the raw
 -- input bytes and a 'JsonError'. Safe on arbitrary/invalid UTF-8 bytes.
+--
+-- >>> let Left err = decode @JsonValue broken
+-- >>> let loc = locateJsonError broken err
+-- >>> (errLine loc, errColumn loc, errCode loc)
+-- (Just 1,Just 18,"JSON007")
 locateJsonError :: BS.ByteString -> JsonError -> ErrorLocation
 locateJsonError bs rawErr =
   let (pathSegs, err) = unwrapErrorPath rawErr
@@ -116,8 +143,12 @@ locateJsonError bs rawErr =
         , "raw byte < 0x20 is forbidden inside JSON strings"
         , Just "Escape control characters as \\n, \\r, \\t, or \\u00XX per RFC 8259." )
       InvalidUtf8 ->
-        ( Nothing, 1, "JSON004", "Invalid UTF-8 byte sequence"
+        ( findInvalidUtf8 bs, 1, "JSON004", "Invalid UTF-8 byte sequence"
         , "input is not valid UTF-8", Just "RFC 8259 requires JSON text to be encoded in valid UTF-8." )
+      InputTooLarge ->
+        ( Nothing, 1, "JSON020", "JSON input exceeds maximum buffer size"
+        , "input exceeds the ~4 GiB structural index address limit"
+        , Just "Split large datasets into NDJSON lines and stream them via Data.Talos.Stream." )
 
     describe UnexpectedEOF =
       ( Just (BS.length bs), 1, "JSON005", "Unexpected end of input"
@@ -159,7 +190,7 @@ locateJsonError bs rawErr =
       , "unexpected field \"" <> fname <> "\" (rejectUnknownFields is enabled)", Nothing )
 
     describe (DuplicateKey k pos) =
-      ( Just pos, T.length k + 2, "JSON014", "Duplicate object key \"" <> k <> "\""
+      ( Just pos, tokenSpanAt bs pos, "JSON014", "Duplicate object key \"" <> k <> "\""
       , "key \"" <> k <> "\" was already defined earlier in this object"
       , Just "Remove the duplicate key or disable rejectDuplicateKeys in Options." )
 
@@ -187,12 +218,33 @@ locateJsonError bs rawErr =
 
     describe (InPath _ inner) = describe inner
 
+-- | Like 'locateJsonError', accepting a 'PaddedBuffer'.
+locateJsonErrorPadded :: PaddedBuffer -> JsonError -> ErrorLocation
+locateJsonErrorPadded pb = locateJsonError (bufferToByteString pb)
+
 -- | Pretty-print a 'JsonError' with 'defaultFormatOptions' and label @"<input>"@.
+--
+-- >>> let Left err = decode @JsonValue broken
+-- >>> T.isInfixOf "$.lodge.owls" (formatJsonError broken err)
+-- True
 formatJsonError :: BS.ByteString -> JsonError -> T.Text
 formatJsonError = formatJsonErrorWith defaultFormatOptions "<input>"
 
+-- | Like 'formatJsonError', accepting a 'PaddedBuffer'.
+formatJsonErrorPadded :: PaddedBuffer -> JsonError -> T.Text
+formatJsonErrorPadded pb = formatJsonError (bufferToByteString pb)
+
+-- | Like 'formatJsonErrorWith', accepting a 'PaddedBuffer'.
+formatJsonErrorWithPadded :: FormatOptions -> FilePath -> PaddedBuffer -> JsonError -> T.Text
+formatJsonErrorWithPadded opts srcName pb =
+  formatJsonErrorWith opts srcName (bufferToByteString pb)
+
 -- | Render a @diagnose@-style multi-line error report with source line,
 -- caret underline, and optional hint. Automatically windows long minified lines.
+--
+-- >>> let Left err = decode @JsonValue broken
+-- >>> T.isInfixOf "critique.json:1:18" (formatJsonErrorWith asciiFormatOptions "critique.json" broken err)
+-- True
 formatJsonErrorWith :: FormatOptions -> FilePath -> BS.ByteString -> JsonError -> T.Text
 formatJsonErrorWith opts srcName bs err =
   let loc = locateJsonError bs err
@@ -343,3 +395,44 @@ findControlByte bs = go 0 False False
                else if b == 0x22 -- '"' (opening string quote)
                  then go (i + 1) True False
                  else go (i + 1) False False
+
+-- | Cold RFC 3629 UTF-8 byte validator returning the byte offset of the first
+-- malformed byte sequence (used to pinpoint 'InvalidUtf8' errors).
+findInvalidUtf8 :: BS.ByteString -> Maybe Int
+findInvalidUtf8 bs = go 0
+  where
+    !n = BS.length bs
+    isCont b = (b .&. 0xC0) == 0x80
+
+    go !i
+      | i >= n = Nothing
+      | otherwise =
+          let !b0 = BS.index bs i
+          in if b0 < 0x80
+               then go (i + 1)
+               else if b0 >= 0xC2 && b0 <= 0xDF then
+                 if i + 1 < n && isCont (BS.index bs (i + 1))
+                   then go (i + 2)
+                   else Just i
+               else if b0 >= 0xE0 && b0 <= 0xEF then
+                 if i + 2 < n then
+                   let !b1 = BS.index bs (i + 1)
+                       !b2 = BS.index bs (i + 2)
+                       !ok1 = case b0 of
+                         0xE0 -> b1 >= 0xA0 && b1 <= 0xBF
+                         0xED -> b1 >= 0x80 && b1 <= 0x9F
+                         _    -> isCont b1
+                   in if ok1 && isCont b2 then go (i + 3) else Just i
+                 else Just i
+               else if b0 >= 0xF0 && b0 <= 0xF4 then
+                 if i + 3 < n then
+                   let !b1 = BS.index bs (i + 1)
+                       !b2 = BS.index bs (i + 2)
+                       !b3 = BS.index bs (i + 3)
+                       !ok1 = case b0 of
+                         0xF0 -> b1 >= 0x90 && b1 <= 0xBF
+                         0xF4 -> b1 >= 0x80 && b1 <= 0x8F
+                         _    -> isCont b1
+                   in if ok1 && isCont b2 && isCont b3 then go (i + 4) else Just i
+                 else Just i
+               else Just i

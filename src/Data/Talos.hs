@@ -18,6 +18,7 @@ module Data.Talos
   ( -- * Buffers
     PaddedBuffer
   , fromByteString
+  , bufferToByteString
   , readPaddedFile
   , bufferLength
     -- * Structural scan backend inspection
@@ -33,12 +34,15 @@ module Data.Talos
   , formatPath
   , ErrorLocation(..)
   , locateJsonError
+  , locateJsonErrorPadded
   , FormatOptions(..)
   , defaultFormatOptions
   , ansiFormatOptions
   , asciiFormatOptions
   , formatJsonError
+  , formatJsonErrorPadded
   , formatJsonErrorWith
+  , formatJsonErrorWithPadded
     -- * Options & wrappers
   , Options(..)
   , SumEncoding(..)
@@ -47,6 +51,7 @@ module Data.Talos
   , stripPrefixLower
   , TaggedMaybe(..)
   , RawJson(..)
+  , mkRawJson
     -- * Reusable parser & top-level decoding
   , Parser
   , newParser
@@ -63,18 +68,26 @@ module Data.Talos
   , decodePadded
   , decodeWith
   , decodeStream
+  , decodeStreamPadded
   , decodeStreamWith
   , decodeStreamWithMaxDepth
+  , decodeStreamPaddedWithMaxDepth
     -- * NDJSON & multi-document streaming (library-agnostic)
   , decodeMany
+  , decodeManyWithMaxDepth
   , decodeManyStream
+  , decodeManyStreamPadded
   , decodeManyWith
   , foldMany
+  , foldManyPadded
   , foldManyWith
   , NdjsonCarry
   , emptyNdjsonCarry
   , ndjsonCarryBytes
+  , ndjsonCarryLength
+  , defaultMaxLineBytes
   , feedNdjsonChunk
+  , feedNdjsonChunkBounded
   , finishNdjson
   , feedNdjsonChunkLenient
   , finishNdjsonLenient
@@ -140,8 +153,10 @@ module Data.Talos
   , foldMapF
   , foldArray
   , foldField
+  , foldFieldUtf8
   , foldPointer
   , foldManyF
+  , foldManyPaddedF
   , foldManyWithF
   , foldNdjsonSourceF
   , foldNdjsonHandleF
@@ -155,18 +170,30 @@ module Data.Talos
   , lookAheadT
   , withMaxDepthT
   , decodeNullableT
+  , decodeRawJsonT
   , runDecoderT
   , runDecoderWithMaxDepthT
   , decodeStreamT
+  , decodeStreamPaddedT
   , decodeStreamWithMaxDepthT
+  , decodeStreamPaddedWithMaxDepthT
   , decodeT
+  , decodeLazyT
+  , decodeFromTextT
+  , decodeFileT
   , decodeWithT
   , withArrayFoldT
   , withObjectT
   , withObjectFieldsT
+  , withObjectUniqueT
+  , withObjectSingleT
   , atFieldT
+  , atFieldUtf8T
+  , atFieldOptT
   , atFieldShortT
   , atIndexT
+  , atPointerT
+  , atPointerTextT
   , ObjectQueryT
   , runObjectQueryT
   , fieldT
@@ -187,9 +214,11 @@ module Data.Talos
   , foldListM
   , premapFM
   , filterFM
+  , handlesFM
   , mapM_F
   , foldArrayM
   , foldFieldM
+  , foldPointerM
     -- * Encoding & pretty-printing
   , Encoding(..)
   , ToJson(..)
@@ -233,6 +262,7 @@ module Data.Talos
   , peekType
   , skipValue
   , decodeRawJson
+  , decodeRawJsonUnchecked
   , failDecoder
   , tryOrElse
   , lookAhead
@@ -241,10 +271,12 @@ module Data.Talos
   , decodeWord64
   , decodeInteger
   , decodeDouble
+  , decodeFloat32
   , decodeScientific
   , decodeBool
   , decodeNull
   , decodeText
+  , decodeTextCopy
   , decodeNullable
   , withArrayFold
   , atIndex
@@ -256,6 +288,7 @@ module Data.Talos
   , withObjectUnique
   , withObjectSingle
   , atField
+  , atFieldUtf8
     -- * Optional dynamic AST
   , JsonValue(..)
   , decodeValue

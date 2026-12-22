@@ -19,7 +19,7 @@ import Control.Exception (bracket)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (isLeft, lefts, rights)
-import Data.Int (Int64)
+import Data.Int (Int64, Int8)
 import Data.Talos
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
@@ -119,9 +119,8 @@ rfc6901Doc = mconcat
 pointerTests :: TestTree
 pointerTests = testGroup "RFC 6901 JSON Pointer Navigation"
   [ testCase "RFC 6901 section 5 standard examples" $ do
-      let pb = fromByteString rfc6901Doc
-          go :: FromJson a => T.Text -> Either JsonError a
-          go ptr = decodeStream pb (atPointerText ptr decodeJson)
+      let go :: FromJson a => T.Text -> Either JsonError a
+          go ptr = decodeStream rfc6901Doc (atPointerText ptr decodeJson)
       assertEqual "/foo"    (Right (["bar", "baz"] :: [T.Text])) (go "/foo")
       assertEqual "/foo/0"  (Right ("bar" :: T.Text))            (go "/foo/0")
       assertEqual "/foo/1"  (Right ("baz" :: T.Text))            (go "/foo/1")
@@ -138,14 +137,13 @@ pointerTests = testGroup "RFC 6901 JSON Pointer Navigation"
       assertBool  "root \"\"" (case go @JsonValue "" of { Right JValObject{} -> True; _ -> False })
 
   , testCase "Invalid pointers & out-of-bounds indices rejected" $ do
-      let pb = fromByteString rfc6901Doc
       assertBool "missing slash"   (isLeft (parsePointer "foo/0"))
       assertBool "bad ~2 escape"   (isLeft (parsePointer "/a~2b"))
       assertBool "trailing ~"      (isLeft (parsePointer "/a~"))
-      assertBool "leading 0 index" (isLeft (decodeStream pb (atPointerText "/foo/01" decodeText)))
+      assertBool "leading 0 index" (isLeft (decodeStream rfc6901Doc (atPointerText "/foo/01" decodeText)))
       assertEqual "oob index"
         (Left (InPath [PathKey "foo"] (IndexOutOfBounds 5 2)))
-        (decodeStream pb (atPointerText "/foo/5" decodeText))
+        (decodeStream rfc6901Doc (atPointerText "/foo/5" decodeText))
 
   , testCase "twitter.json direct pointer extraction without DOM" $ do
       let path = "reference/simdjson/jsonexamples/twitter.json"
@@ -156,10 +154,10 @@ pointerTests = testGroup "RFC 6901 JSON Pointer Navigation"
           pb <- readPaddedFile path
           assertEqual "first tweet author"
             (Right ("ayuu0123" :: T.Text))
-            (decodeStream pb (atPointerText "/statuses/0/user/screen_name" decodeText))
+            (decodeStreamPadded pb (atPointerText "/statuses/0/user/screen_name" decodeText))
           assertEqual "first tweet id"
             (Right (505874924095815681 :: Int64))
-            (decodeStream pb (atPointerText "/statuses/0/id" decodeInt64))
+            (decodeStreamPadded pb (atPointerText "/statuses/0/id" decodeInt64))
 
   , testProperty "parsePointer . formatPointer round-trip" prop_pointer_roundtrip
   ]
@@ -247,6 +245,25 @@ ndjsonTests = testGroup "Streaming-Agnostic NDJSON & Incremental Chunks"
         res <- withBinaryFile fp ReadMode $ \h ->
           foldNdjsonHandle 4096 h (decodeJson @DupRecGen) (\acc x -> pure (x : acc)) []
         assertEqual "oversized NDJSON line via Handle" (Right expected) (fmap reverse res)
+
+  , testCase "decodeManyStream / foldMany reject zero-consuming decoders (no infinite loop)" $ do
+      assertBool "pure () fails cleanly" (isLeft (decodeManyStream "1 2 3" (pure ())))
+      assertBool "lookAhead fails cleanly" (isLeft (foldMany "1" (lookAhead peekType) (\n _ -> n + 1) (0 :: Int)))
+
+  , testCase "feedNdjsonChunkBounded enforces max line size & finishNdjsonLenient flushes trailing line" $ do
+      p <- newParser 256
+      resOver <- feedNdjsonChunkBounded 16 p emptyNdjsonCarry (BS8.replicate 32 'a') decodeValue
+      assertBool "exceeding maxLineBytes rejected" (isLeft resOver)
+      -- Trailing non-empty line without final newline in lenient mode
+      (c1, rs1) <- feedNdjsonChunkLenient p emptyNdjsonCarry "{\"drId\":1,\"drName\":\"a\"}\n{\"drId\":2,\"drName\":\"b\"}" (decodeJson @DupRecGen)
+      rs2 <- finishNdjsonLenient p c1 (decodeJson @DupRecGen)
+      assertEqual "lenient chunk + trailing EOF flush"
+        [Right (DupRecGen 1 "a"), Right (DupRecGen 2 "b")]
+        (rs1 ++ rs2)
+      -- Trailing malformed line without newline in lenient mode
+      (c2, _) <- feedNdjsonChunkLenient p emptyNdjsonCarry "{bad_trailing" (decodeJson @DupRecGen)
+      rsBad <- finishNdjsonLenient p c2 (decodeJson @DupRecGen)
+      assertBool "lenient trailing malformed yields Left" (length (lefts rsBad) == 1)
 
   , testProperty "incremental NDJSON invariant across arbitrary/1-byte chunks" prop_ndjson_chunk_invariance
   , testProperty "lenient NDJSON recovers all valid lines around corrupted lines" prop_ndjson_lenient_recovery
@@ -393,6 +410,50 @@ diagnosticTests = testGroup "Cold Diagnostics (ErrorLocation & Box-Drawing)"
               maxLineLen = maximum (map T.length (T.lines rendered))
           assertBool ("expected windowed line < 140 chars, got " ++ show maxLineLen) (maxLineLen < 140)
           assertBool "contains ellipsis" ("…" `T.isInfixOf` rendered)
+  , testCase "same-line multi-byte UTF-8 column, InvalidUtf8 byte offset, bounded int offset & escaped DuplicateKey span" $ do
+      -- Same-line multi-byte UTF-8 column: {"😀日本": 0123}
+      -- Codepoints before '0': { " 😀 日 本 " : ' ' => 8 codepoints => column 9!
+      let sameLine = TE.encodeUtf8 "{\"😀日本\": 0123}"
+      case decode @JsonValue sameLine of
+        Left err -> do
+          let loc = locateJsonError sameLine err
+          assertEqual "same-line UTF-8 line" (Just 1) (errLine loc)
+          assertEqual "same-line UTF-8 column" (Just 9) (errColumn loc)
+          assertEqual "same-line span" 4 (errSpanLength loc)
+        Right v -> assertFailure ("Expected error, got: " ++ show v)
+
+      -- InvalidUtf8 reports exact byte offset of the first bad byte
+      let badUtf8 = "{\"ok\":\"a\xFFz\"}"
+      case decode @JsonValue badUtf8 of
+        Left err -> do
+          let loc = locateJsonError badUtf8 err
+          assertEqual "JSON004" "JSON004" (errCode loc)
+          assertEqual "InvalidUtf8 exact byte offset" (Just 8) (errByteOffset loc)
+          assertEqual "InvalidUtf8 line" (Just 1) (errLine loc)
+        Right v -> assertFailure ("Expected InvalidUtf8, got: " ++ show v)
+
+      -- Bounded Int8 overflow reports InvalidNumber with non-zero byte offset
+      let badInt8 = "[1, 999]"
+      case decode @[Int8] badInt8 of
+        Left err -> case unwrapErrorPath err of
+          ([PathIndex 1], InvalidNumber off) -> assertEqual "offset of 999" 4 off
+          other -> assertFailure ("Expected InvalidNumber 4, got: " ++ show other)
+        Right v -> assertFailure ("Expected Int8 overflow, got: " ++ show v)
+
+      -- Escaped DuplicateKey span uses raw token length ("\\u0064rId" = 10 bytes, not 6)
+      let dupEsc = "{\"drId\":1,\"\\u0064rId\":2,\"drName\":\"a\"}"
+          opts   = defaultOptions { rejectDuplicateKeys = True }
+      case decodeStream dupEsc (genericDecodeJsonWith @DupRecGen opts) of
+        Left err -> do
+          let loc = locateJsonError dupEsc err
+          assertEqual "JSON014" "JSON014" (errCode loc)
+          assertEqual "escaped dup key span" 11 (errSpanLength loc)
+        Right v -> assertFailure ("Expected DuplicateKey, got: " ++ show v)
+
+      -- formatPath escapes ASCII control characters as \u00xx
+      assertEqual "control char path escaping"
+        "$[\"a\\u0000\\u001fb\"]"
+        (formatPath [PathKey "a\x00\x1f\&b"])
   ]
 
 --------------------------------------------------------------------------------
@@ -408,7 +469,7 @@ duplicateKeyTests = testGroup "Configurable Duplicate-Key Policy"
 
   , testCase "GHC.Generics rejectDuplicateKeys = True catches known, escaped & unknown dups" $ do
       let opts = defaultOptions { rejectDuplicateKeys = True }
-          runD bs = decodeStream (fromByteString bs) (genericDecodeJsonWith @DupRecGen opts)
+          runD bs = decodeStream bs (genericDecodeJsonWith @DupRecGen opts)
       assertEqual "unique ok" (Right (DupRecGen 1 "a")) (runD "{\"drId\":1,\"drName\":\"a\"}")
       assertBool "dup known"   (isDupKey "drId"  (runD "{\"drId\":1,\"drId\":2,\"drName\":\"a\"}"))
       assertBool "dup escaped" (isDupKey "drId"  (runD "{\"drId\":1,\"\\u0064rId\":2,\"drName\":\"a\"}"))
@@ -428,8 +489,8 @@ duplicateKeyTests = testGroup "Configurable Duplicate-Key Policy"
       let strictMapDec :: Decoder (M.Map T.Text Int64)
           strictMapDec = withObjectUnique M.empty (\k m -> (\v -> M.insert k v m) <$> decodeInt64) Right
       assertEqual "unique map" (Right (M.fromList [("a", 1), ("b", 2)]))
-                               (decodeStream (fromByteString "{\"a\":1,\"b\":2}") strictMapDec)
-      assertBool  "dup map"    (isDupKey "a" (decodeStream (fromByteString "{\"a\":1,\"a\":2}") strictMapDec))
+                               (decodeStream "{\"a\":1,\"b\":2}" strictMapDec)
+      assertBool  "dup map"    (isDupKey "a" (decodeStream "{\"a\":1,\"a\":2}" strictMapDec))
   ]
   where
     isDupKey k (Left (DuplicateKey k' _)) = k == k'

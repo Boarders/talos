@@ -48,13 +48,36 @@ import Data.Talos.Encode
   ( Elems, Fields, (.=), array, fieldE, item, itemE, object, omitNothing )
 import Prelude hiding ((>>))
 
+-- $setup
+-- >>> :set -XBlockArguments -XOverloadedStrings -XQualifiedDo
+-- >>> import Data.Talos.Encode (encode, (.=))
+-- >>> import qualified Data.Talos.Encode.Do as J
+-- >>> import Data.Text (Text)
+
 -- | Sequence two 'Fields' or two 'Elems' statements inside a @QualifiedDo@
 -- block by interleaving commas via 'Semigroup' ('<>').
+--
+-- >>> :{
+-- encode $ J.object J.do
+--   "address" .= ("Ash Tree Lane" :: Text)
+--   "hallway_minutes" .= (5.5 :: Double)
+--   J.whenF False ("minotaur" .= True)
+--   J.omitNothing "author" (Just ("Zampano" :: Text))
+-- :}
+-- "{\"address\":\"Ash Tree Lane\",\"hallway_minutes\":5.5,\"author\":\"Zampano\"}"
 {-# INLINE (>>) #-}
 (>>) :: Semigroup m => m -> m -> m
 (>>) = (<>)
 
 -- | Conditionally emit 'Fields' or 'Elems' inside a @QualifiedDo@ block.
+--
+-- >>> :{
+-- encode $ J.array J.do
+--   J.item ("cherry pie" :: Text)
+--   J.whenF True (J.item ("coffee" :: Text))
+--   J.item (315 :: Int)
+-- :}
+-- "[\"cherry pie\",\"coffee\",315]"
 {-# INLINE whenF #-}
 whenF :: Monoid m => Bool -> m -> m
 whenF True  m = m

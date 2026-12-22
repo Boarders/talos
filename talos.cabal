@@ -1,6 +1,6 @@
 cabal-version: 3.4
 name:          talos
-version:       0.1.0.0
+version:       0.2.0.0
 synopsis:      Pure Haskell SIMD-accelerated On-Demand JSON parser and encoder (zero FFI)
 description:
   A pure Haskell (zero-FFI by default) JSON parser and encoder modeled on
@@ -124,6 +124,7 @@ library
     , base                 >= 4.23 && < 5
     , bytestring           >= 0.12 && < 0.13
     , containers           >= 0.7  && < 0.9
+    , deepseq              >= 1.5  && < 1.6
     , ghc-prim             >= 0.14 && < 0.15
     , hashable             >= 1.4  && < 1.6
     , primitive            >= 0.8  && < 0.10
@@ -143,6 +144,12 @@ test-suite talos-test
   other-modules:
     Test.Generators
     Test.Minefield
+    Test.Oracle
+    Test.Oracle.BitLogic
+    Test.Oracle.Encode
+    Test.Oracle.Number
+    Test.Oracle.Scan
+    Test.Oracle.String
     Test.Properties.RoundTrip
     Test.Properties.Scan
     Test.Properties.Differential
@@ -183,6 +190,22 @@ test-suite talos-readme-examples
     , bytestring
     , containers
     , directory
+    , talos
+    , text
+    , transformers
+
+test-suite talos-doctest
+  import:          shared-options
+  type:            exitcode-stdio-1.0
+  hs-source-dirs:  test
+  main-is:         Doctest.hs
+  build-depends:
+    , base
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , process
     , talos
     , text
     , transformers

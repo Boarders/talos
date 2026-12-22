@@ -97,9 +97,23 @@ prop_aeson_value_simd_roundtrip = withTests 300 $ property $ do
   val <- forAll (genAesonValue 3)
   let !talosBytes = Talos.encode (encodeAesonValue val)
       !aesonBytes = LBS.toStrict (Aeson.encode val)
-  Talos.decodeStream (Talos.fromByteString aesonBytes) decodeAesonValue === Right val
+  Talos.decodeStream aesonBytes decodeAesonValue === Right val
   Aeson.eitherDecodeStrict' @Aeson.Value talosBytes === Right val
-  Talos.decodeStream (Talos.fromByteString talosBytes) decodeAesonValue === Right val
+  Talos.decodeStream talosBytes decodeAesonValue === Right val
+
+prop_jsonValue_aeson_conversion_roundtrip :: Property
+prop_jsonValue_aeson_conversion_roundtrip = withTests 300 $ property $ do
+  val <- forAll (genAesonValue 3)
+  jsonValueToAeson (aesonToJsonValue val) === val
+
+prop_via_talos_large_integer_roundtrip :: Property
+prop_via_talos_large_integer_roundtrip = withTests 200 $ property $ do
+  n <- forAll $ Gen.frequency
+    [ (50, Gen.integral (Range.linear (-(10^(60 :: Int))) (10^(60 :: Int))))
+    , (50, Gen.element [10^(20 :: Int), -(10^(20 :: Int)), 10^(30 :: Int), 10^(100 :: Int), 10^(200 :: Int) + 7])
+    ]
+  Aeson.fromJSON @(ViaTalos Integer) (Aeson.toJSON (ViaTalos n)) === Aeson.Success (ViaTalos n)
+  Aeson.fromJSON @(ViaTalos [Integer]) (Aeson.toJSON (ViaTalos [n, negate n])) === Aeson.Success (ViaTalos [n, negate n])
 
 prop_via_aeson_and_via_talos :: Property
 prop_via_aeson_and_via_talos = withTests 1000 $ property $ do
@@ -160,9 +174,15 @@ unitTests = testGroup "Unit tests"
 
   , testCase "decodeAesonValue enforces universal talos max-depth limit" $ do
       let deep = BS8.pack (replicate 2000 '[' ++ replicate 2000 ']')
-      case Talos.decodeStream (Talos.fromByteString deep) decodeAesonValue of
-        Left (Talos.MaxDepthExceeded _) -> pure ()
+      case Talos.decodeStream deep decodeAesonValue of
+        Left (Talos.MaxDepthExceeded lim) -> assertEqual "default max depth" Talos.defaultMaxDepth lim
         other -> assertFailure ("Expected MaxDepthExceeded, got: " ++ show other)
+
+  , testCase "ViaTalos toJSON handles deep values (> defaultMaxDepth) without silently returning Null" $ do
+      let deepVal = iterate (\v -> Talos.JValArray [v]) (Talos.JValNumber 1) !! 1100
+      case Aeson.toJSON (ViaTalos deepVal) of
+        Aeson.Array _ -> pure ()
+        other -> assertFailure ("Expected deep Array, got: " ++ show other)
 
   , testCase "jsonValueToAeson / aesonToJsonValue losslessly round-trip arbitrary precision Scientific" $ do
       let big = Sci.scientific 123456789012345678901234567890 500
@@ -183,6 +203,8 @@ main :: IO ()
 main = defaultMain $ testGroup "talos-aeson"
   [ unitTests
   , testProperty "SIMD decodeAesonValue / encodeAesonValue round-trip vs aeson" prop_aeson_value_simd_roundtrip
+  , testProperty "jsonValueToAeson . aesonToJsonValue round-trip" prop_jsonValue_aeson_conversion_roundtrip
+  , testProperty "ViaTalos large Integer (>= 10^20) round-trip" prop_via_talos_large_integer_roundtrip
   , testProperty "ViaAeson & ViaTalos DerivingVia round-trip & byte-identical encoding" prop_via_aeson_and_via_talos
   , testProperty "O(1) toAesonEncoding / fromAesonEncoding identity" prop_encoding_bridge_identity
   , testProperty "reusable Parser eitherDecodeAesonWith lazy-IO safety" prop_reusable_parser_either_decode_aeson

@@ -22,6 +22,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Bits ((.&.), shiftR)
 import Data.Either (isLeft)
+import Data.Functor.Identity (Identity(..))
 import Data.Int (Int16, Int32, Int64, Int8)
 import Data.List (foldl')
 import qualified Data.Map.Strict as M
@@ -276,7 +277,7 @@ prop_pointer_differential_vs_tree = withTests 300 $ property $ do
       H.failure
     Right ptr -> do
       let expected = evalPointerRef ptr doc
-          actual   = decodeStream (fromByteString rawJsonBytes) (atPointer ptr (decodeJson @JsonValue))
+          actual   = decodeStream rawJsonBytes (atPointer ptr (decodeJson @JsonValue))
       case (expected, actual) of
         (Just ev, Right av) -> av === ev
         (Nothing, Left _)   -> pure ()
@@ -289,7 +290,7 @@ prop_pointer_differential_vs_tree = withTests 300 $ property $ do
 pointerOffsetUnitTest :: TestTree
 pointerOffsetUnitTest = testCase "atPointer reports actual non-zero byte offset when indexing scalar" $ do
   let bs = "{\"user\": {\"age\": 42}}"
-  case decodeStream (fromByteString bs) (atPointerText "/user/age/foo" decodeInt64) of
+  case decodeStream bs (atPointerText "/user/age/foo" decodeInt64) of
     Left err -> case unwrapErrorPath err of
       (segs, ExpectedType _ off) -> do
         assertEqual "path" [PathKey "user", PathKey "age"] segs
@@ -330,49 +331,60 @@ prop_max_depth_exact_boundary = withTests 100 $ property $ do
   -- 1. JsonValue (withArrayFold & withObject)
   H.assert (not (isLeft (decodeWithMaxDepth @JsonValue d arrOk)))
   case decodeWithMaxDepth @JsonValue d arrFail of
-    Left (MaxDepthExceeded _) -> pure ()
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
   H.assert (not (isLeft (decodeWithMaxDepth @JsonValue d objOk)))
   case decodeWithMaxDepth @JsonValue d objFail of
-    Left (MaxDepthExceeded _) -> pure ()
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
   -- 2. skipValue
-  H.assert (not (isLeft (decodeStreamWithMaxDepth d (fromByteString arrOk) skipValue)))
-  case decodeStreamWithMaxDepth d (fromByteString arrFail) skipValue of
-    Left (MaxDepthExceeded _) -> pure ()
+  H.assert (not (isLeft (decodeStreamWithMaxDepth d arrOk skipValue)))
+  case decodeStreamWithMaxDepth d arrFail skipValue of
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
   -- 3. decodeRawJson
-  H.assert (not (isLeft (decodeStreamWithMaxDepth d (fromByteString arrOk) decodeRawJson)))
-  case decodeStreamWithMaxDepth d (fromByteString arrFail) decodeRawJson of
-    Left (MaxDepthExceeded _) -> pure ()
+  H.assert (not (isLeft (decodeStreamWithMaxDepth d arrOk decodeRawJson)))
+  case decodeStreamWithMaxDepth d arrFail decodeRawJson of
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
   -- 4. withObjectSingle
-  decodeStreamWithMaxDepth d (fromByteString objOk) (decodeNestedSingleObj d) === Right 1
-  case decodeStreamWithMaxDepth d (fromByteString objFail) (decodeNestedSingleObj (d + 1)) of
-    Left (MaxDepthExceeded _) -> pure ()
+  decodeStreamWithMaxDepth d objOk (decodeNestedSingleObj d) === Right 1
+  case decodeStreamWithMaxDepth d objFail (decodeNestedSingleObj (d + 1)) of
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
   -- 5. runArraySeq
-  decodeStreamWithMaxDepth d (fromByteString arrOk) (decodeNestedArraySeq d) === Right 1
-  case decodeStreamWithMaxDepth d (fromByteString arrFail) (decodeNestedArraySeq (d + 1)) of
-    Left (MaxDepthExceeded _) -> pure ()
+  decodeStreamWithMaxDepth d arrOk (decodeNestedArraySeq d) === Right 1
+  case decodeStreamWithMaxDepth d arrFail (decodeNestedArraySeq (d + 1)) of
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
   -- 6. atPointer
   let ptrOkTxt   = T.replicate d "/a"
       ptrFailTxt = T.replicate (d + 1) "/a"
-  decodeStreamWithMaxDepth d (fromByteString objOk) (atPointerText ptrOkTxt decodeInt64) === Right 1
-  case decodeStreamWithMaxDepth d (fromByteString objFail) (atPointerText ptrFailTxt decodeInt64) of
-    Left (MaxDepthExceeded _) -> pure ()
+  decodeStreamWithMaxDepth d objOk (atPointerText ptrOkTxt decodeInt64) === Right 1
+  case decodeStreamWithMaxDepth d objFail (atPointerText ptrFailTxt decodeInt64) of
+    Left (MaxDepthExceeded lim) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
-  -- 7. withMaxDepth can ONLY tighten, NEVER relax an enclosing budget
-  case decodeStreamWithMaxDepth d (fromByteString arrFail) (withMaxDepth (d + 100) (decodeJson @JsonValue)) of
-    Left (MaxDepthExceeded _) -> pure ()
+  -- 7. withMaxDepth can ONLY tighten, NEVER relax an enclosing budget,
+  --    and reports the exact effective tightened limit!
+  case decodeStreamWithMaxDepth d arrFail (withMaxDepth (d + 100) (decodeJson @JsonValue)) of
+    Left (MaxDepthExceeded lim) -> lim === d
+    other -> H.annotate (show other) >> H.failure
+
+  let tighter = max 1 (d - 1)
+  case decodeStreamWithMaxDepth d (mkNestedArrays (tighter + 1)) (withMaxDepth tighter (decodeJson @JsonValue)) of
+    Left (MaxDepthExceeded lim) -> lim === tighter
+    other -> H.annotate (show other) >> H.failure
+
+  -- 8. DecoderT reports exact effective limit too
+  case decodeStreamWithMaxDepthT d arrFail (liftDecoder (decodeJson @JsonValue)) of
+    Identity (Left (MaxDepthExceeded lim)) -> lim === d
     other -> H.annotate (show other) >> H.failure
 
 --------------------------------------------------------------------------------

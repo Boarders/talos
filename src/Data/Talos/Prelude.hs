@@ -13,8 +13,11 @@
 -- For low-level streaming cursor primitives ('RawKey', 'withObject', 'ArraySeq'),
 -- import "Data.Talos.OnDemand" or "Data.Talos".
 module Data.Talos.Prelude
-  ( -- * Typeclasses & deriving
-    FromJson(..)
+  ( -- * Common scalar types re-exported for ergonomics
+    Int64
+  , Text
+    -- * Typeclasses & deriving
+  , FromJson(..)
   , FromJsonKey(..)
   , ToJson(..)
   , ToJsonKey(..)
@@ -27,6 +30,7 @@ module Data.Talos.Prelude
   , stripPrefixLower
   , TaggedMaybe(..)
   , RawJson(..)
+  , mkRawJson
   , genericDecodeJson
   , genericDecodeJsonWith
   , genericToEncoding
@@ -37,6 +41,7 @@ module Data.Talos.Prelude
     -- * Decoding (memory, files, handles, transport-agnostic sources)
   , PaddedBuffer
   , fromByteString
+  , bufferToByteString
   , readPaddedFile
   , Parser
   , newParser
@@ -50,8 +55,10 @@ module Data.Talos.Prelude
   , decodePadded
   , decodeWith
   , decodeStream
+  , decodeStreamPadded
   , decodeStreamWith
   , decodeStreamWithMaxDepth
+  , decodeStreamPaddedWithMaxDepth
     -- * Encoding & pretty-printing (memory, files, handles, transport-agnostic sinks)
   , Encoding
   , encode
@@ -78,8 +85,32 @@ module Data.Talos.Prelude
   , omitNothing
   , item
   , itemE
-    -- * Declarative path projections & single-pass ObjectQuery
+    -- * Core On-Demand Decoder combinators, path projections & ObjectQuery
   , Decoder
+  , JsonType(..)
+  , peekType
+  , skipValue
+  , failDecoder
+  , tryOrElse
+  , lookAhead
+  , withMaxDepth
+  , decodeInt64
+  , decodeInt
+  , decodeWord64
+  , decodeInteger
+  , decodeDouble
+  , decodeFloat32
+  , decodeScientific
+  , decodeBool
+  , decodeNull
+  , decodeText
+  , decodeTextCopy
+  , decodeNullable
+  , decodeRawJson
+  , atField
+  , atFieldUtf8
+  , atIndex
+  , withArrayFold
   , At(..)
   , AtOpt(..)
   , AtPath(..)
@@ -128,8 +159,10 @@ module Data.Talos.Prelude
   , foldMapF
   , foldArray
   , foldField
+  , foldFieldUtf8
   , foldPointer
   , foldManyF
+  , foldManyPaddedF
   , foldManyWithF
   , foldNdjsonSourceF
   , foldNdjsonHandleF
@@ -141,15 +174,29 @@ module Data.Talos.Prelude
   , failDecoderT
   , tryOrElseT
   , lookAheadT
+  , withMaxDepthT
   , decodeNullableT
+  , decodeRawJsonT
   , decodeStreamT
+  , decodeStreamPaddedT
+  , decodeStreamWithMaxDepthT
+  , decodeStreamPaddedWithMaxDepthT
   , decodeT
+  , decodeLazyT
+  , decodeFromTextT
+  , decodeFileT
   , decodeWithT
   , withArrayFoldT
   , withObjectT
   , withObjectFieldsT
+  , withObjectUniqueT
+  , withObjectSingleT
   , atFieldT
+  , atFieldUtf8T
+  , atFieldOptT
   , atIndexT
+  , atPointerT
+  , atPointerTextT
   , ObjectQueryT
   , runObjectQueryT
   , fieldT
@@ -167,26 +214,38 @@ module Data.Talos.Prelude
   , nestedT
   , FoldM(..)
   , generalizeFold
+  , foldListM
   , premapFM
   , filterFM
+  , handlesFM
   , mapM_F
   , foldArrayM
   , foldFieldM
+  , foldPointerM
     -- * NDJSON & incremental streaming
   , decodeMany
+  , decodeManyWithMaxDepth
   , decodeManyStream
+  , decodeManyStreamPadded
   , decodeManyWith
   , foldMany
+  , foldManyPadded
   , foldManyWith
   , foldNdjsonSource
   , foldNdjsonHandle
   , foldNdjsonFile
   , NdjsonCarry
   , emptyNdjsonCarry
+  , ndjsonCarryBytes
+  , ndjsonCarryLength
+  , defaultMaxLineBytes
   , feedNdjsonChunk
+  , feedNdjsonChunkBounded
   , finishNdjson
   , feedNdjsonChunkLenient
   , finishNdjsonLenient
+  , feedNdjsonChunkPure
+  , finishNdjsonPure
     -- * RFC 6901 JSON Pointer & dynamic AST
   , JsonPointer(..)
   , PointerSegment(..)
@@ -206,13 +265,18 @@ module Data.Talos.Prelude
   , formatPath
   , ErrorLocation(..)
   , locateJsonError
+  , locateJsonErrorPadded
   , FormatOptions(..)
   , defaultFormatOptions
   , ansiFormatOptions
   , asciiFormatOptions
   , formatJsonError
+  , formatJsonErrorPadded
   , formatJsonErrorWith
+  , formatJsonErrorWithPadded
   ) where
 
+import Data.Int (Int64)
 import Data.Talos
+import Data.Text (Text)
 import GHC.Generics (Generic, Generically(..))

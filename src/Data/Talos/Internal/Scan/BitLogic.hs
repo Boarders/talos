@@ -141,13 +141,14 @@ writeBitIndexes# dst outIdx base bits0 s0 =
     _  ->
       let !cnt# = fastPopCnt64# bits0
           !rev0 = bitReverse64# bits0
-      in case write4# dst outIdx base rev0 s0 of
-           (# s1, rev4 #) ->
-             if isTrue# (cnt# <=# 4#)
-               then (# s1, outIdx +# cnt# #)
-               else
-                 let !s2 = writeLoop# dst (outIdx +# 4#) base rev4 s1
-                 in (# s2, outIdx +# cnt# #)
+      in if isTrue# (cnt# >=# 4#)
+           then case write4# dst outIdx base rev0 s0 of
+                  (# s1, rev4 #) ->
+                    let !s2 = writeLoop# dst (outIdx +# 4#) base rev4 s1
+                    in (# s2, outIdx +# cnt# #)
+           else
+             let !s1 = writeLoop# dst outIdx base rev0 s0
+             in (# s1, outIdx +# cnt# #)
   where
     {-# INLINE write1# #-}
     write1# :: MutableByteArray# s -> Int# -> Word32# -> Word64# -> State# s -> (# State# s, Word64# #)

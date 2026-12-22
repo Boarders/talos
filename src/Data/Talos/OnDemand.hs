@@ -24,6 +24,10 @@
 -- Higher-level layers ('Data.Talos.Decode', 'Data.Talos.Derive',
 -- 'Data.Talos.Pointer', 'Data.Talos.Value') build exclusively on this
 -- module.
+--
+-- === Sample JSON used in examples below
+--
+-- >>> let adjunction = "{\"left\":\"Free\",\"right\":\"Forgetful\",\"order\":2,\"faithful\":true,\"counit\":null,\"morphisms\":[1,2,3],\"lodge\":{\"curtains\":\"red\",\"floor\":\"chevron\"}}" :: BS.ByteString
 module Data.Talos.OnDemand
   ( -- * Cursor monad, depth limits & backtracking
     Decoder(..)
@@ -42,6 +46,7 @@ module Data.Talos.OnDemand
   , currentOffset
   , skipValue
   , decodeRawJson
+  , decodeRawJsonUnchecked
     -- * Zero-copy keys
   , RawKey(..)
   , rawKeyLength
@@ -57,10 +62,12 @@ module Data.Talos.OnDemand
   , decodeWord64
   , decodeInteger
   , decodeDouble
+  , decodeFloat32
   , decodeScientific
   , decodeBool
   , decodeNull
   , decodeText
+  , decodeTextCopy
   , decodeNullable
     -- * Streaming container combinators
   , withArrayFold
@@ -75,6 +82,7 @@ module Data.Talos.OnDemand
   , withObjectUnique
   , withObjectSingle
   , atField
+  , atFieldUtf8
   , atFieldShort
   , atFieldOptShort
   ) where
@@ -86,7 +94,7 @@ import Data.Int (Int64)
 import Data.Talos.Error (JsonError(..), PathSegment(..), prependPath)
 import Data.Talos.Internal.Buffer (PaddedBuffer(..))
 import Data.Talos.Internal.Number
-  ( isJsonDelimiter#, parseDoubleAt#, parseInt64At#, parseIntegerAt#
+  ( isJsonDelimiter#, parseDoubleAt#, parseFloatAt#, parseInt64At#, parseIntegerAt#
   , parseScientificAt#, parseWord64At#
   )
 import Data.Talos.Internal.Scan (StructuralIndex(..))
@@ -105,6 +113,13 @@ import GHC.Int (Int64(..))
 import GHC.IO (IO(..), unsafeDupablePerformIO)
 import GHC.Ptr (Ptr(..))
 import GHC.Word (Word64(..), Word8(..))
+
+-- $setup
+-- >>> :set -XOverloadedStrings -XTypeApplications
+-- >>> import qualified Data.ByteString as BS
+-- >>> import Data.Talos.Decode (decodeStream)
+-- >>> import Data.Talos.OnDemand
+-- >>> import qualified Data.Text as T
 
 -- | Default maximum container nesting depth (matching simdjson's @DEFAULT_MAX_DEPTH@).
 defaultMaxDepth :: Int
@@ -144,14 +159,15 @@ rawKeyHasEscapes :: RawKey -> Bool
 rawKeyHasEscapes (RawKey _ _ _ _ esc#) = isTrue# (esc# /=# 0#)
 
 -- | Unboxed state-passing cursor over a 'StructuralIndex'.
--- Both the token index (@Int#@) and remaining container depth budget (@Int#@)
--- stay in CPU registers; uses an unboxed sum so monadic binds never allocate
--- @Right@ closures on the heap.
+-- The token index (@Int#@), effective max-depth limit (@Int#@), and remaining
+-- container depth budget (@Int#@) stay in CPU registers; uses an unboxed sum
+-- so monadic binds never allocate @Right@ closures on the heap.
 newtype Decoder a = Decoder
   { runDecoder#
       :: ByteArray#   -- padded UTF-8 JSON bytes
       -> ByteArray#   -- Word32# structural byte offsets
       -> Int#         -- total structural index count
+      -> Int#         -- effective max-depth limit (for accurate error reporting)
       -> Int#         -- remaining container nesting depth budget
       -> Int#         -- current structural token index
       -> (# JsonError | (# Int#, a #) #)
@@ -159,58 +175,72 @@ newtype Decoder a = Decoder
 
 instance Functor Decoder where
   {-# INLINE fmap #-}
-  fmap f (Decoder g) = Decoder $ \bs idxs n remD i ->
-    case g bs idxs n remD i of
+  fmap f (Decoder g) = Decoder $ \bs idxs n maxD remD i ->
+    case g bs idxs n maxD remD i of
       (# e | #)           -> (# e | #)
       (# | (# i', a #) #) -> (# | (# i', f a #) #)
 
 instance Applicative Decoder where
   {-# INLINE pure #-}
-  pure a = Decoder $ \_ _ _ _ i -> (# | (# i, a #) #)
+  pure a = Decoder $ \_ _ _ _ _ i -> (# | (# i, a #) #)
   {-# INLINE (<*>) #-}
-  Decoder mf <*> Decoder ma = Decoder $ \bs idxs n remD i ->
-    case mf bs idxs n remD i of
+  Decoder mf <*> Decoder ma = Decoder $ \bs idxs n maxD remD i ->
+    case mf bs idxs n maxD remD i of
       (# e | #)           -> (# e | #)
       (# | (# i1, f #) #) ->
-        case ma bs idxs n remD i1 of
+        case ma bs idxs n maxD remD i1 of
           (# e | #)           -> (# e | #)
           (# | (# i2, a #) #) -> (# | (# i2, f a #) #)
 
 instance Monad Decoder where
   {-# INLINE (>>=) #-}
-  Decoder ma >>= k = Decoder $ \bs idxs n remD i ->
-    case ma bs idxs n remD i of
+  Decoder ma >>= k = Decoder $ \bs idxs n maxD remD i ->
+    case ma bs idxs n maxD remD i of
       (# e | #)           -> (# e | #)
-      (# | (# i1, a #) #) -> runDecoder# (k a) bs idxs n remD i1
+      (# | (# i1, a #) #) -> runDecoder# (k a) bs idxs n maxD remD i1
+
+instance MonadFail Decoder where
+  {-# INLINE fail #-}
+  fail msg = failDecoder (CustomError (T.pack msg))
 
 -- | Fail decoding immediately with a 'JsonError'.
 {-# INLINE failDecoder #-}
 failDecoder :: JsonError -> Decoder a
-failDecoder e = Decoder $ \_ _ _ _ _ -> (# e | #)
+failDecoder e = Decoder $ \_ _ _ _ _ _ -> (# e | #)
 
 -- | Tighten the maximum remaining nesting depth for a sub-decoder.
 -- Never raises the depth above the enclosing decoder's remaining budget.
+--
+-- >>> decodeStream "[[[1]]]" (withMaxDepth 2 skipValue)
+-- Left (MaxDepthExceeded 2)
 {-# INLINE withMaxDepth #-}
 withMaxDepth :: Int -> Decoder a -> Decoder a
-withMaxDepth (I# lim#) (Decoder d) = Decoder $ \bs idxs n remD i ->
-  let !eff# = if isTrue# (lim# <# remD) then lim# else remD
-  in d bs idxs n eff# i
+withMaxDepth (I# lim#) (Decoder d) = Decoder $ \bs idxs n maxD remD i ->
+  let !effMax# = if isTrue# (lim# <# maxD) then lim# else maxD
+      !effRem# = if isTrue# (lim# <# remD) then lim# else remD
+  in d bs idxs n effMax# effRem# i
 
 -- | Try the first decoder; if it fails, rewind the unboxed token cursor back to
 -- its original position (zero allocation) and run the second decoder.
+--
+-- >>> decodeStream "\"yoneda\"" (tryOrElse (show <$> decodeInt) (T.unpack <$> decodeText))
+-- Right "yoneda"
 {-# INLINE tryOrElse #-}
 tryOrElse :: Decoder a -> Decoder a -> Decoder a
-tryOrElse (Decoder d1) (Decoder d2) = Decoder $ \bs idxs n remD i ->
-  case d1 bs idxs n remD i of
+tryOrElse (Decoder d1) (Decoder d2) = Decoder $ \bs idxs n maxD remD i ->
+  case d1 bs idxs n maxD remD i of
     r@(# | _ #) -> r
-    (# _ | #)   -> d2 bs idxs n remD i
+    (# _ | #)   -> d2 bs idxs n maxD remD i
 
 -- | Run a decoder without advancing the cursor (useful for peeking a @"tag"@
 -- field inside an internally-tagged object before streaming the full object).
+--
+-- >>> decodeStream adjunction (atField "order" ((,) <$> lookAhead peekType <*> decodeInt))
+-- Right (JNumber,2)
 {-# INLINE lookAhead #-}
 lookAhead :: Decoder a -> Decoder a
-lookAhead (Decoder d) = Decoder $ \bs idxs n remD i ->
-  case d bs idxs n remD i of
+lookAhead (Decoder d) = Decoder $ \bs idxs n maxD remD i ->
+  case d bs idxs n maxD remD i of
     (# e | #)          -> (# e | #)
     (# | (# _, a #) #) -> (# | (# i, a #) #)
 
@@ -226,7 +256,7 @@ runDecoder = runDecoderWithMaxDepth defaultMaxDepth
 runDecoderWithMaxDepth
   :: Int -> PaddedBuffer -> StructuralIndex -> Decoder a -> Either JsonError a
 runDecoderWithMaxDepth (I# maxD#) (PaddedBuffer ba _ _) (StructuralIndex idxs (I# n#)) (Decoder d) =
-  case d ba idxs n# maxD# 0# of
+  case d ba idxs n# maxD# maxD# 0# of
     (# e | #) -> Left e
     (# | (# iEnd, a #) #)
       | isTrue# (iEnd ==# n#) -> Right a
@@ -238,7 +268,7 @@ runDecoderWithMaxDepth (I# maxD#) (PaddedBuffer ba _ _) (StructuralIndex idxs (I
 runDecoderPartial :: PaddedBuffer -> StructuralIndex -> Decoder a -> Either JsonError a
 runDecoderPartial (PaddedBuffer ba _ _) (StructuralIndex idxs (I# n#)) (Decoder d) =
   let !(I# maxD#) = defaultMaxDepth
-  in case d ba idxs n# maxD# 0# of
+  in case d ba idxs n# maxD# maxD# 0# of
        (# e | #)          -> Left e
        (# | (# _, a #) #) -> Right a
 
@@ -254,7 +284,7 @@ runDecoderAt
   -> Decoder a
   -> Either JsonError (Int, a)
 runDecoderAt (I# maxD#) (PaddedBuffer ba _ _) (StructuralIndex idxs (I# n#)) (I# start#) (Decoder d) =
-  case d ba idxs n# maxD# start# of
+  case d ba idxs n# maxD# maxD# start# of
     (# e | #)              -> Left e
     (# | (# iNext, a #) #) -> Right (I# iNext, a)
 
@@ -267,9 +297,12 @@ tokByte# :: ByteArray# -> ByteArray# -> Int# -> Int#
 tokByte# bs idxs i = word2Int# (word8ToWord# (indexWord8Array# bs (tokOff# idxs i)))
 
 -- | Inspect the 'JsonType' of the value at the current cursor without advancing.
+--
+-- >>> decodeStream adjunction (atField "lodge" (peekType <* skipValue))
+-- Right JObject
 {-# INLINE peekType #-}
 peekType :: Decoder JsonType
-peekType = Decoder $ \bs idxs n _ i ->
+peekType = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -290,42 +323,80 @@ peekType = Decoder $ \bs idxs n _ i ->
 -- | Byte offset of the current structural token (or @0@ at EOF).
 {-# INLINE currentOffset #-}
 currentOffset :: Decoder Int
-currentOffset = Decoder $ \_ idxs n _ i ->
+currentOffset = Decoder $ \_ idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# | (# i, 0 #) #)
     else (# | (# i, I# (tokOff# idxs i) #) #)
 
 -- | Skip any JSON value (scalar, string, array, or deeply nested object)
--- in O(structurals) by walking only the structural scan index array, while enforcing
--- the remaining container nesting depth budget.
+-- in O(structurals) by walking only the structural scan index array, enforcing
+-- exact bracket matching (@{@ with @}@, @[@ with @]@) and the remaining
+-- container nesting depth budget.
+--
+-- >>> decodeStream "[{\"minotaur\":[[1,2,3]]}, 430]" (runArraySeq (arrayElem skipValue *> arrayElem decodeInt))
+-- Right 430
 {-# INLINE skipValue #-}
 skipValue :: Decoder ()
-skipValue = Decoder $ \bs idxs n remD i ->
+skipValue = Decoder $ \bs idxs n maxD remD i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
       let !b = tokByte# bs idxs i
       in if isTrue# (b ==# 0x7B#) || isTrue# (b ==# 0x5B#) -- '{' or '['
            then if isTrue# (remD <=# 0#)
-                  then (# MaxDepthExceeded defaultMaxDepth | #)
-                  else case skipContainer# bs idxs n remD (i +# 1#) 1# of
+                  then (# MaxDepthExceeded (I# maxD) | #)
+                  else
+                    let !initBit = if isTrue# (b ==# 0x7B#) then wordToWord64# 1## else wordToWord64# 0##
+                    in case skipContainer# bs idxs n maxD remD (i +# 1#) 1# initBit [] of
                          (# e | #)  -> (# e | #)
                          (# | i' #) -> (# | (# i', () #) #)
-           else (# | (# i +# 1#, () #) #)
+           else if isTrue# (b ==# 0x2C#) || isTrue# (b ==# 0x3A#)
+                || isTrue# (b ==# 0x5D#) || isTrue# (b ==# 0x7D#)
+             then (# ExpectedType "JSON value" (I# (tokOff# idxs i)) | #)
+             else (# | (# i +# 1#, () #) #)
 
-skipContainer# :: ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> (# JsonError | Int# #)
-skipContainer# bs idxs n maxD = go
+-- | Zero-allocation exact bracket-matching container skipper.
+-- Uses a 64-bit register bitstack (@1@ = @{@, @0@ = @[@) for depths <= 64
+-- and spills cleanly to a list only when nesting exceeds 64.
+skipContainer#
+  :: ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> Int# -> Word64# -> [Int]
+  -> (# JsonError | Int# #)
+skipContainer# bs idxs n maxD remD = go
   where
-    go i depth
-      | isTrue# (depth ==# 0#) = (# | i #)
-      | isTrue# (depth ># maxD) = (# MaxDepthExceeded (I# maxD) | #)
-      | isTrue# (i >=# n)      = (# UnexpectedEOF | #)
+    go i depth !bitStk !spill
+      | isTrue# (depth ==# 0#)   = (# | i #)
+      | isTrue# (depth ># remD)  = (# MaxDepthExceeded (I# maxD) | #)
+      | isTrue# (i >=# n)        = (# UnexpectedEOF | #)
       | otherwise =
           let !b = tokByte# bs idxs i
-              !d' | isTrue# (b ==# 0x7B#) || isTrue# (b ==# 0x5B#) = depth +# 1#
-                  | isTrue# (b ==# 0x7D#) || isTrue# (b ==# 0x5D#) = depth -# 1#
-                  | otherwise                                      = depth
-          in go (i +# 1#) d'
+          in case b of
+               0x7B# -> -- '{' (push 1)
+                 if isTrue# (depth <# 64#)
+                   then go (i +# 1#) (depth +# 1#)
+                           (or64# (uncheckedShiftL64# bitStk 1#) (wordToWord64# 1##)) spill
+                   else go (i +# 1#) (depth +# 1#) bitStk (1 : spill)
+               0x5B# -> -- '[' (push 0)
+                 if isTrue# (depth <# 64#)
+                   then go (i +# 1#) (depth +# 1#)
+                           (uncheckedShiftL64# bitStk 1#) spill
+                   else go (i +# 1#) (depth +# 1#) bitStk (0 : spill)
+               0x7D# -> -- '}' (expect top == 1)
+                 if isTrue# (depth <=# 64#)
+                   then if isTrue# (eqWord64# (and64# bitStk (wordToWord64# 1##)) (wordToWord64# 1##))
+                          then go (i +# 1#) (depth -# 1#) (uncheckedShiftRL64# bitStk 1#) spill
+                          else (# ExpectedChar ']' (I# (tokOff# idxs i)) | #)
+                   else case spill of
+                          (1 : sp') -> go (i +# 1#) (depth -# 1#) bitStk sp'
+                          _         -> (# ExpectedChar ']' (I# (tokOff# idxs i)) | #)
+               0x5D# -> -- ']' (expect top == 0)
+                 if isTrue# (depth <=# 64#)
+                   then if isTrue# (eqWord64# (and64# bitStk (wordToWord64# 1##)) (wordToWord64# 0##))
+                          then go (i +# 1#) (depth -# 1#) (uncheckedShiftRL64# bitStk 1#) spill
+                          else (# ExpectedChar '}' (I# (tokOff# idxs i)) | #)
+                   else case spill of
+                          (0 : sp') -> go (i +# 1#) (depth -# 1#) bitStk sp'
+                          _         -> (# ExpectedChar '}' (I# (tokOff# idxs i)) | #)
+               _ -> go (i +# 1#) depth bitStk spill
 
 -- | Zero-copy comparison of a 'RawKey' against a strict ASCII/UTF-8 'BS.ByteString'.
 -- Fast path (no escapes): zero allocation. Slow path (escaped key like @"\\u0061"@):
@@ -406,9 +477,19 @@ rawKeyToText (RawKey ba quoteAt _ _ _) =
 
 -- | Decode a JSON string into 'T.Text' (O(1) zero-copy when unescaped, full RFC 8259
 -- unescaping including UTF-16 surrogate pairs when backslashes are present).
+--
+-- __Memory retention note:__ Unescaped strings borrow a slice of the backing
+-- 'PaddedBuffer'. When streaming large files or NDJSON batches (e.g.
+-- 'Data.Talos.Stream.foldNdjsonFile', which uses 1 MiB batch buffers), retaining
+-- even a single unescaped 'T.Text' from each batch will pin the entire batch
+-- buffer in memory. Use 'decodeTextCopy' (or call 'T.copy') for strings that
+-- outlive the current document or batch.
+--
+-- >>> decodeStream adjunction (atField "left" decodeText)
+-- Right "Free"
 {-# INLINE decodeText #-}
 decodeText :: Decoder T.Text
-decodeText = Decoder $ \bs idxs n _ i ->
+decodeText = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -417,10 +498,21 @@ decodeText = Decoder $ \bs idxs n _ i ->
            (# e | #) -> (# e | #)
            (# | t #) -> (# | (# i +# 1#, t #) #)
 
+-- | Like 'decodeText', but always copies unescaped strings into a fresh
+-- right-sized 'T.Text' so long-lived values (such as interned identifiers or
+-- AST literals retained past 'Data.Talos.Stream.foldNdjsonFile') never pin a
+-- large 'PaddedBuffer' batch in memory.
+{-# INLINE decodeTextCopy #-}
+decodeTextCopy :: Decoder T.Text
+decodeTextCopy = T.copy <$> decodeText
+
 -- | Decode an RFC 8259 signed 64-bit integer.
+--
+-- >>> decodeStream adjunction (atField "order" decodeInt64)
+-- Right 2
 {-# INLINE decodeInt64 #-}
 decodeInt64 :: Decoder Int64
-decodeInt64 = Decoder $ \bs idxs n _ i ->
+decodeInt64 = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -430,6 +522,9 @@ decodeInt64 = Decoder $ \bs idxs n _ i ->
            (# | v# #) -> (# | (# i +# 1#, I64# v# #) #)
 
 -- | Decode a machine 'Int'.
+--
+-- >>> decodeStream adjunction (atField "order" decodeInt)
+-- Right 2
 {-# INLINE decodeInt #-}
 decodeInt :: Decoder Int
 decodeInt = fromIntegral <$> decodeInt64
@@ -437,7 +532,7 @@ decodeInt = fromIntegral <$> decodeInt64
 -- | Decode an RFC 8259 unsigned 64-bit integer.
 {-# INLINE decodeWord64 #-}
 decodeWord64 :: Decoder Word64
-decodeWord64 = Decoder $ \bs idxs n _ i ->
+decodeWord64 = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -449,7 +544,7 @@ decodeWord64 = Decoder $ \bs idxs n _ i ->
 -- | Decode an RFC 8259 arbitrary-precision signed 'Integer'.
 {-# INLINE decodeInteger #-}
 decodeInteger :: Decoder Integer
-decodeInteger = Decoder $ \bs idxs n _ i ->
+decodeInteger = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -459,9 +554,12 @@ decodeInteger = Decoder $ \bs idxs n _ i ->
            Right v -> (# | (# i +# 1#, v #) #)
 
 -- | Decode an RFC 8259 IEEE-754 'Double'.
+--
+-- >>> decodeStream "5.5" decodeDouble
+-- Right 5.5
 {-# INLINE decodeDouble #-}
 decodeDouble :: Decoder Double
-decodeDouble = Decoder $ \bs idxs n _ i ->
+decodeDouble = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -470,10 +568,22 @@ decodeDouble = Decoder $ \bs idxs n _ i ->
            (# e | #)  -> (# e | #)
            (# | d# #) -> (# | (# i +# 1#, D# d# #) #)
 
+-- | Decode an exact RFC 8259 IEEE-754 'Float' (binary32) with no double-rounding.
+{-# INLINE decodeFloat32 #-}
+decodeFloat32 :: Decoder Float
+decodeFloat32 = Decoder $ \bs idxs n _ _ i ->
+  if isTrue# (i >=# n)
+    then (# UnexpectedEOF | #)
+    else
+      let !off = tokOff# idxs i
+      in case parseFloatAt# bs off of
+           (# e | #)  -> (# e | #)
+           (# | f# #) -> (# | (# i +# 1#, F# f# #) #)
+
 -- | Decode an exact RFC 8259 JSON number into 'Sci.Scientific'.
 {-# INLINE decodeScientific #-}
 decodeScientific :: Decoder Sci.Scientific
-decodeScientific = Decoder $ \bs idxs n _ i ->
+decodeScientific = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -482,10 +592,58 @@ decodeScientific = Decoder $ \bs idxs n _ i ->
            Left e  -> (# e | #)
            Right v -> (# | (# i +# 1#, v #) #)
 
+-- | Validate any RFC 8259 JSON value at the cursor without building an AST.
+validateJsonValue :: Decoder ()
+validateJsonValue = do
+  ty <- peekType
+  case ty of
+    JNull   -> decodeNull
+    JBool   -> () <$ decodeBool
+    JNumber -> () <$ decodeScientific
+    JString -> () <$ decodeText
+    JArray  -> withArrayFold (\() -> validateJsonValue) ()
+    JObject -> withObjectFields () (\_ () -> validateJsonValue)
+
 -- | Capture the raw UTF-8 JSON bytes of the current value (scalar, string, array,
--- or object) without decoding its contents, enforcing the max-depth budget.
+-- or object), validating RFC 8259 syntax and enforcing the max-depth budget so
+-- the resulting 'RawJson' is guaranteed valid JSON.
+--
+-- >>> decodeStream adjunction (atField "lodge" decodeRawJson)
+-- Right (RawJson {unRawJson = "{\"curtains\":\"red\",\"floor\":\"chevron\"}"})
 decodeRawJson :: Decoder RawJson
-decodeRawJson = Decoder $ \bs idxs n remD i ->
+decodeRawJson = Decoder $ \bs idxs n maxD remD i ->
+  if isTrue# (i >=# n)
+    then (# UnexpectedEOF | #)
+    else
+      let !startOff = tokOff# idxs i
+          !b0       = word2Int# (word8ToWord# (indexWord8Array# bs startOff))
+      in case runDecoder# validateJsonValue bs idxs n maxD remD i of
+           (# e | #) -> (# e | #)
+           (# | (# iEnd, () #) #) ->
+             let !endOff
+                   | isTrue# (b0 ==# 0x7B#) || isTrue# (b0 ==# 0x5B#) =
+                       tokOff# idxs (iEnd -# 1#) +# 1#
+                   | isTrue# (b0 ==# 0x22#) =
+                       let !(# kEnd, _ #) = scanStringEnd# bs (startOff +# 1#)
+                       in kEnd +# 1#
+                   | otherwise =
+                       scanScalarEnd# bs startOff
+             in (# | (# iEnd, RawJson (sliceBytes# bs startOff (endOff -# startOff)) #) #)
+  where
+    scanScalarEnd# bs p =
+      let !b = word2Int# (word8ToWord# (indexWord8Array# bs p))
+      in if isJsonDelimiter# b then p else scanScalarEnd# bs (p +# 1#)
+
+    sliceBytes# :: ByteArray# -> Int# -> Int# -> BS.ByteString
+    sliceBytes# bs off# len# =
+      unsafeDupablePerformIO $ BSI.create (I# len#) $ \(Ptr dst#) ->
+        IO $ \s -> (# copyByteArrayToAddr# bs off# dst# len# s, () #)
+
+-- | Fast non-validating variant of 'decodeRawJson': captures the raw slice via
+-- 'skipValue' (enforcing exact bracket matching and max depth, but skipping
+-- internal scalar/escape validation). Only use on trusted input.
+decodeRawJsonUnchecked :: Decoder RawJson
+decodeRawJsonUnchecked = Decoder $ \bs idxs n maxD remD i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -493,8 +651,10 @@ decodeRawJson = Decoder $ \bs idxs n remD i ->
           !b0       = word2Int# (word8ToWord# (indexWord8Array# bs startOff))
       in if isTrue# (b0 ==# 0x7B#) || isTrue# (b0 ==# 0x5B#) -- '{' or '['
            then if isTrue# (remD <=# 0#)
-                  then (# MaxDepthExceeded defaultMaxDepth | #)
-                  else case skipContainer# bs idxs n remD (i +# 1#) 1# of
+                  then (# MaxDepthExceeded (I# maxD) | #)
+                  else
+                    let !initBit = if isTrue# (b0 ==# 0x7B#) then wordToWord64# 1## else wordToWord64# 0##
+                    in case skipContainer# bs idxs n maxD remD (i +# 1#) 1# initBit [] of
                          (# e | #) -> (# e | #)
                          (# | iEnd #) ->
                            let !endOff = tokOff# idxs (iEnd -# 1#) +# 1#
@@ -504,9 +664,12 @@ decodeRawJson = Decoder $ \bs idxs n remD i ->
                let !(# kEnd, _ #) = scanStringEnd# bs (startOff +# 1#)
                    !endOff        = kEnd +# 1#
                in (# | (# i +# 1#, RawJson (sliceBytes# bs startOff (endOff -# startOff)) #) #)
-             else
-               let !endOff = scanScalarEnd# bs startOff
-               in (# | (# i +# 1#, RawJson (sliceBytes# bs startOff (endOff -# startOff)) #) #)
+             else if isTrue# (b0 ==# 0x2C#) || isTrue# (b0 ==# 0x3A#)
+                  || isTrue# (b0 ==# 0x5D#) || isTrue# (b0 ==# 0x7D#)
+               then (# ExpectedType "JSON value" (I# startOff) | #)
+               else
+                 let !endOff = scanScalarEnd# bs startOff
+                 in (# | (# i +# 1#, RawJson (sliceBytes# bs startOff (endOff -# startOff)) #) #)
   where
     scanScalarEnd# bs p =
       let !b = word2Int# (word8ToWord# (indexWord8Array# bs p))
@@ -518,9 +681,12 @@ decodeRawJson = Decoder $ \bs idxs n remD i ->
         IO $ \s -> (# copyByteArrayToAddr# bs off# dst# len# s, () #)
 
 -- | Decode an exact JSON boolean (@true@ or @false@ followed by a legal delimiter).
+--
+-- >>> decodeStream adjunction (atField "faithful" decodeBool)
+-- Right True
 {-# INLINE decodeBool #-}
 decodeBool :: Decoder Bool
-decodeBool = Decoder $ \bs idxs n _ i ->
+decodeBool = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -540,9 +706,12 @@ decodeBool = Decoder $ \bs idxs n _ i ->
            _ -> (# InvalidBool (I# off) | #)
 
 -- | Decode an exact JSON @null@ token.
+--
+-- >>> decodeStream adjunction (atField "counit" decodeNull)
+-- Right ()
 {-# INLINE decodeNull #-}
 decodeNull :: Decoder ()
-decodeNull = Decoder $ \bs idxs n _ i ->
+decodeNull = Decoder $ \bs idxs n _ _ i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -554,9 +723,12 @@ decodeNull = Decoder $ \bs idxs n _ i ->
 
 -- | Decode a nullable JSON value: @null@ becomes 'Nothing', any other token
 -- is delegated to the inner 'Decoder'.
+--
+-- >>> decodeStream adjunction (atField "counit" (decodeNullable decodeText))
+-- Right Nothing
 {-# INLINE decodeNullable #-}
 decodeNullable :: Decoder a -> Decoder (Maybe a)
-decodeNullable (Decoder d) = Decoder $ \bs idxs n remD i ->
+decodeNullable (Decoder d) = Decoder $ \bs idxs n maxD remD i ->
   if isTrue# (i >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -568,15 +740,18 @@ decodeNullable (Decoder d) = Decoder $ \bs idxs n remD i ->
                 && isJsonDelimiter# (word2Int# (word8ToWord# (indexWord8Array# bs (off +# 4#))))
                then (# | (# i +# 1#, Nothing #) #)
                else (# InvalidNull (I# off) | #)
-           else case d bs idxs n remD i of
+           else case d bs idxs n maxD remD i of
                   (# e | #)           -> (# e | #)
                   (# | (# i', a #) #) -> (# | (# i', Just a #) #)
 
 -- | Streaming zero-allocation left fold over a JSON array (analogous to @serde::de::SeqAccess@).
 -- Enforces the remaining container depth budget.
+--
+-- >>> decodeStream adjunction (atField "morphisms" (withArrayFold (\acc -> (+ acc) <$> decodeInt) 0))
+-- Right 6
 {-# INLINE withArrayFold #-}
 withArrayFold :: (b -> Decoder b) -> b -> Decoder b
-withArrayFold step acc0 = Decoder $ \bs idxs n remD i0 ->
+withArrayFold step acc0 = Decoder $ \bs idxs n maxD remD i0 ->
   if isTrue# (i0 >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -584,7 +759,7 @@ withArrayFold step acc0 = Decoder $ \bs idxs n remD i0 ->
       in if isTrue# (b0 /=# 0x5B#) -- '['
            then (# ExpectedChar '[' (I# (tokOff# idxs i0)) | #)
            else if isTrue# (remD <=# 0#)
-             then (# MaxDepthExceeded defaultMaxDepth | #)
+             then (# MaxDepthExceeded (I# maxD) | #)
              else
                let !i1    = i0 +# 1#
                    !remD' = remD -# 1#
@@ -592,17 +767,17 @@ withArrayFold step acc0 = Decoder $ \bs idxs n remD i0 ->
                     then (# UnexpectedEOF | #)
                     else if isTrue# (tokByte# bs idxs i1 ==# 0x5D#) -- ']'
                       then (# | (# i1 +# 1#, acc0 #) #)
-                      else go bs idxs n remD' i1 0# acc0
+                      else go bs idxs n maxD remD' i1 0# acc0
   where
-    go bs idxs n remD' i idx# !acc =
-      case runDecoder# (step acc) bs idxs n remD' i of
+    go bs idxs n maxD remD' i idx# !acc =
+      case runDecoder# (step acc) bs idxs n maxD remD' i of
         (# e | #)              -> (# prependPath (PathIndex (I# idx#)) e | #)
         (# | (# i1, !acc' #) #) ->
           if isTrue# (i1 >=# n)
             then (# UnexpectedEOF | #)
             else case tokByte# bs idxs i1 of
-              0x2C# -> go bs idxs n remD' (i1 +# 1#) (idx# +# 1#) acc' -- ','
-              0x5D# -> (# | (# i1 +# 1#, acc' #) #)                    -- ']'
+              0x2C# -> go bs idxs n maxD remD' (i1 +# 1#) (idx# +# 1#) acc' -- ','
+              0x5D# -> (# | (# i1 +# 1#, acc' #) #)                          -- ']'
               _     -> (# ExpectedChar ']' (I# (tokOff# idxs i1)) | #)
 
 -- | Cold-branch-only helper: attaches the current object key to a failing
@@ -622,6 +797,9 @@ prependRawKey rk e =
 -- via 'skipValue', decodes element @targetIdx@, and skips all remaining elements
 -- to the closing @]@. Fails with 'IndexOutOfBounds' if @targetIdx@ is negative
 -- or exceeds the array length.
+--
+-- >>> decodeStream adjunction (atField "morphisms" (atIndex 2 decodeInt))
+-- Right 3
 {-# INLINE atIndex #-}
 atIndex :: Int -> Decoder a -> Decoder a
 atIndex targetIdx elemDec
@@ -636,6 +814,16 @@ atIndex targetIdx elemDec
       | idx == targetIdx = (\ !a -> (idx + 1, Just a)) <$> elemDec
       | otherwise        = skipValue >> pure (idx + 1, mAcc)
 
+-- | Validate an escaped object key string (cold path, only invoked when
+-- @kHasEsc /= 0@) so malformed escapes or lone surrogates in skipped keys
+-- always fail with 'InvalidString'.
+{-# NOINLINE validateEscapedKey# #-}
+validateEscapedKey# :: ByteArray# -> Int# -> Maybe JsonError
+validateEscapedKey# bs kOff =
+  case decodeStringAt# bs kOff of
+    (# e | #) -> Just e
+    (# | _ #) -> Nothing
+
 -- | Streaming single-pass object visitor (analogous to @serde::de::MapAccess@).
 -- Passes each key as a zero-copy 'RawKey' along with the current strict accumulator;
 -- the callback either decodes the field value or calls 'skipValue'.
@@ -646,7 +834,7 @@ withObject
   -> (RawKey -> b -> Decoder b)
   -> (b -> Either JsonError a)
   -> Decoder a
-withObject acc0 onField finish = Decoder $ \bs idxs n remD i0 ->
+withObject acc0 onField finish = Decoder $ \bs idxs n maxD remD i0 ->
   if isTrue# (i0 >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -654,7 +842,7 @@ withObject acc0 onField finish = Decoder $ \bs idxs n remD i0 ->
       in if isTrue# (b0 /=# 0x7B#) -- '{'
            then (# ExpectedChar '{' (I# (tokOff# idxs i0)) | #)
            else if isTrue# (remD <=# 0#)
-             then (# MaxDepthExceeded defaultMaxDepth | #)
+             then (# MaxDepthExceeded (I# maxD) | #)
              else
                let !i1    = i0 +# 1#
                    !remD' = remD -# 1#
@@ -664,9 +852,9 @@ withObject acc0 onField finish = Decoder $ \bs idxs n remD i0 ->
                       then case finish acc0 of
                              Left e  -> (# e | #)
                              Right a -> (# | (# i1 +# 1#, a #) #)
-                      else go bs idxs n remD' i1 acc0
+                      else go bs idxs n maxD remD' i1 acc0
   where
-    go bs idxs n remD' i !acc =
+    go bs idxs n maxD remD' i !acc =
       if isTrue# (i +# 1# >=# n)
         then (# UnexpectedEOF | #)
         else
@@ -679,21 +867,29 @@ withObject acc0 onField finish = Decoder $ \bs idxs n remD i0 ->
                      !(# kEnd, kHasEsc #) = scanStringEnd# bs kStart
                      !kLen = kEnd -# kStart
                      !colonIdx = i +# 1#
-                 in if isTrue# (tokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
-                      then (# ExpectedChar ':' (I# (tokOff# idxs colonIdx)) | #)
-                      else
-                        let !rawKey = RawKey bs kOff kStart kLen kHasEsc
-                        in case runDecoder# (onField rawKey acc) bs idxs n remD' (colonIdx +# 1#) of
-                             (# e | #)                 -> (# prependRawKey rawKey e | #)
-                             (# | (# iNext, !acc' #) #) ->
-                               if isTrue# (iNext >=# n)
-                                 then (# UnexpectedEOF | #)
-                                 else case tokByte# bs idxs iNext of
-                                   0x2C# -> go bs idxs n remD' (iNext +# 1#) acc' -- ','
-                                   0x7D# -> case finish acc' of                   -- '}'
-                                              Left e  -> (# e | #)
-                                              Right a -> (# | (# iNext +# 1#, a #) #)
-                                   _     -> (# ExpectedChar '}' (I# (tokOff# idxs iNext)) | #)
+                 in if isTrue# (kHasEsc /=# 0#)
+                      then case validateEscapedKey# bs kOff of
+                             Just e  -> (# e | #)
+                             Nothing -> contKey bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx acc
+                      else contKey bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx acc
+
+    {-# INLINE contKey #-}
+    contKey bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx !acc =
+      if isTrue# (tokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
+        then (# ExpectedChar ':' (I# (tokOff# idxs colonIdx)) | #)
+        else
+          let !rawKey = RawKey bs kOff kStart kLen kHasEsc
+          in case runDecoder# (onField rawKey acc) bs idxs n maxD remD' (colonIdx +# 1#) of
+               (# e | #)                 -> (# prependRawKey rawKey e | #)
+               (# | (# iNext, !acc' #) #) ->
+                 if isTrue# (iNext >=# n)
+                   then (# UnexpectedEOF | #)
+                   else case tokByte# bs idxs iNext of
+                     0x2C# -> go bs idxs n maxD remD' (iNext +# 1#) acc' -- ','
+                     0x7D# -> case finish acc' of                         -- '}'
+                                Left e  -> (# e | #)
+                                Right a -> (# | (# iNext +# 1#, a #) #)
+                     _     -> (# ExpectedChar '}' (I# (tokOff# idxs iNext)) | #)
 
 -- | Non-inlined 'withObject' for very wide records (>16 fields), preventing GHC's
 -- @-O2@ worker-wrapper pass from exploding large nested tuple accumulators during compilation.
@@ -705,16 +901,17 @@ withObjectBoxed
   -> Decoder a
 withObjectBoxed = withObject
 
--- | Scoped variant of 'withObject' where a per-object state handle @b@ (e.g. a
--- fresh 'SmallMutableArray#' that never escapes) is created once on @{@, mutated
--- in-place by @onField@ returning @Decoder ()@, and finalized via an unboxed sum.
+-- | Sound, @State#@--threaded scoped variant of 'withObject' where a per-object
+-- mutable handle @b@ (e.g. a fresh 'SmallMutableArray#' that never escapes) is
+-- allocated once on @{@, mutated in-place along a single linear @State# RealWorld@
+-- token, and finalized before returning.
 {-# INLINE withObjectScoped #-}
 withObjectScoped
   :: (State# RealWorld -> (# State# RealWorld, b #))
-  -> (RawKey -> b -> Decoder ())
-  -> (b -> (# JsonError | a #))
+  -> (RawKey -> b -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> State# RealWorld -> (# State# RealWorld, (# JsonError | Int# #) #))
+  -> (b -> State# RealWorld -> (# State# RealWorld, (# JsonError | a #) #))
   -> Decoder a
-withObjectScoped mkInit onField finish = Decoder $ \bs idxs n remD i0 ->
+withObjectScoped mkInit onField finish = Decoder $ \bs idxs n maxD remD i0 ->
   if isTrue# (i0 >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -722,7 +919,7 @@ withObjectScoped mkInit onField finish = Decoder $ \bs idxs n remD i0 ->
       in if isTrue# (b0 /=# 0x7B#) -- '{'
            then (# ExpectedChar '{' (I# (tokOff# idxs i0)) | #)
            else if isTrue# (remD <=# 0#)
-             then (# MaxDepthExceeded defaultMaxDepth | #)
+             then (# MaxDepthExceeded (I# maxD) | #)
              else
                let !i1    = i0 +# 1#
                    !remD' = remD -# 1#
@@ -730,14 +927,14 @@ withObjectScoped mkInit onField finish = Decoder $ \bs idxs n remD i0 ->
                     then (# UnexpectedEOF | #)
                     else runRW# $ \s0 ->
                       case mkInit s0 of
-                        (# _, !acc0 #) ->
+                        (# s1, !acc0 #) ->
                           if isTrue# (tokByte# bs idxs i1 ==# 0x7D#) -- '}'
-                            then case finish acc0 of
-                                   (# e | #) -> (# e | #)
-                                   (# | a #) -> (# | (# i1 +# 1#, a #) #)
-                            else go bs idxs n remD' i1 acc0
+                            then case finish acc0 s1 of
+                                   (# _, (# e | #) #) -> (# e | #)
+                                   (# _, (# | a #) #) -> (# | (# i1 +# 1#, a #) #)
+                            else go bs idxs n maxD remD' i1 acc0 s1
   where
-    go bs idxs n remD' i !acc =
+    go bs idxs n maxD remD' i !acc s =
       if isTrue# (i +# 1# >=# n)
         then (# UnexpectedEOF | #)
         else
@@ -750,23 +947,34 @@ withObjectScoped mkInit onField finish = Decoder $ \bs idxs n remD i0 ->
                      !(# kEnd, kHasEsc #) = scanStringEnd# bs kStart
                      !kLen = kEnd -# kStart
                      !colonIdx = i +# 1#
-                 in if isTrue# (tokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
-                      then (# ExpectedChar ':' (I# (tokOff# idxs colonIdx)) | #)
-                      else
-                        let !rawKey = RawKey bs kOff kStart kLen kHasEsc
-                        in case runDecoder# (onField rawKey acc) bs idxs n remD' (colonIdx +# 1#) of
-                             (# e | #)              -> (# prependRawKey rawKey e | #)
-                             (# | (# iNext, !() #) #) ->
-                               if isTrue# (iNext >=# n)
-                                 then (# UnexpectedEOF | #)
-                                 else case tokByte# bs idxs iNext of
-                                   0x2C# -> go bs idxs n remD' (iNext +# 1#) acc -- ','
-                                   0x7D# -> case finish acc of                   -- '}'
-                                              (# e | #) -> (# e | #)
-                                              (# | a #) -> (# | (# iNext +# 1#, a #) #)
-                                   _     -> (# ExpectedChar '}' (I# (tokOff# idxs iNext)) | #)
+                 in if isTrue# (kHasEsc /=# 0#)
+                      then case validateEscapedKey# bs kOff of
+                             Just e  -> (# e | #)
+                             Nothing -> contKey bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx acc s
+                      else contKey bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx acc s
+
+    {-# INLINE contKey #-}
+    contKey bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx !acc s =
+      if isTrue# (tokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
+        then (# ExpectedChar ':' (I# (tokOff# idxs colonIdx)) | #)
+        else
+          let !rawKey = RawKey bs kOff kStart kLen kHasEsc
+          in case onField rawKey acc bs idxs n maxD remD' (colonIdx +# 1#) s of
+               (# _, (# e | #) #) -> (# prependRawKey rawKey e | #)
+               (# s', (# | iNext #) #) ->
+                 if isTrue# (iNext >=# n)
+                   then (# UnexpectedEOF | #)
+                   else case tokByte# bs idxs iNext of
+                     0x2C# -> go bs idxs n maxD remD' (iNext +# 1#) acc s' -- ','
+                     0x7D# -> case finish acc s' of                         -- '}'
+                                (# _, (# e | #) #) -> (# e | #)
+                                (# _, (# | a #) #) -> (# | (# iNext +# 1#, a #) #)
+                     _     -> (# ExpectedChar '}' (I# (tokOff# idxs iNext)) | #)
 
 -- | Variant of 'withObject' when the accumulator is already the final result.
+--
+-- >>> decodeStream adjunction (atField "lodge" (withObjectFields [] (\k acc -> do v <- decodeText; pure ((rawKeyToText k, v) : acc))))
+-- Right [(Right "floor","chevron"),(Right "curtains","red")]
 {-# INLINE withObjectFields #-}
 withObjectFields :: b -> (RawKey -> b -> Decoder b) -> Decoder b
 withObjectFields acc0 onField = withObject acc0 onField Right
@@ -774,6 +982,9 @@ withObjectFields acc0 onField = withObject acc0 onField Right
 -- | Strict variant of 'withObject' that rejects any duplicate JSON object key
 -- (decoded or skipped) with 'DuplicateKey'. Useful for custom 'Data.Map.Map' /
 -- 'Data.HashMap.Strict.HashMap' or security-sensitive object decoders.
+--
+-- >>> decodeStream "{\"owls\":1,\"owls\":2}" (withObjectUnique () (\_ () -> skipValue) Right)
+-- Left (DuplicateKey "owls" 10)
 withObjectUnique
   :: b
   -> (T.Text -> b -> Decoder b)
@@ -794,7 +1005,7 @@ withObjectUnique acc0 onField finish =
 -- Rejects empty objects @{}@ and objects containing more than one key.
 {-# INLINE withObjectSingle #-}
 withObjectSingle :: (RawKey -> Decoder a) -> Decoder a
-withObjectSingle onKey = Decoder $ \bs idxs n remD i0 ->
+withObjectSingle onKey = Decoder $ \bs idxs n maxD remD i0 ->
   if isTrue# (i0 >=# n)
     then (# UnexpectedEOF | #)
     else
@@ -802,7 +1013,7 @@ withObjectSingle onKey = Decoder $ \bs idxs n remD i0 ->
       in if isTrue# (b0 /=# 0x7B#) -- '{'
            then (# ExpectedChar '{' (I# (tokOff# idxs i0)) | #)
            else if isTrue# (remD <=# 0#)
-             then (# MaxDepthExceeded defaultMaxDepth | #)
+             then (# MaxDepthExceeded (I# maxD) | #)
              else
                let !i1    = i0 +# 1#
                    !remD' = remD -# 1#
@@ -818,62 +1029,70 @@ withObjectSingle onKey = Decoder $ \bs idxs n remD i0 ->
                                  !(# kEnd, kHasEsc #) = scanStringEnd# bs kStart
                                  !kLen = kEnd -# kStart
                                  !colonIdx = i1 +# 1#
-                             in if isTrue# (tokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
-                                  then (# ExpectedChar ':' (I# (tokOff# idxs colonIdx)) | #)
-                                  else
-                                    let !rawKey = RawKey bs kOff kStart kLen kHasEsc
-                                    in case runDecoder# (onKey rawKey) bs idxs n remD' (colonIdx +# 1#) of
-                                         (# e | #)              -> (# prependRawKey rawKey e | #)
-                                         (# | (# iNext, a #) #) ->
-                                           if isTrue# (iNext >=# n)
-                                             then (# UnexpectedEOF | #)
-                                             else if isTrue# (tokByte# bs idxs iNext ==# 0x7D#) -- '}'
-                                               then (# | (# iNext +# 1#, a #) #)
-                                               else (# ExpectedChar '}' (I# (tokOff# idxs iNext)) | #)
+                             in if isTrue# (kHasEsc /=# 0#)
+                                  then case validateEscapedKey# bs kOff of
+                                         Just e  -> (# e | #)
+                                         Nothing -> contSingle bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx
+                                  else contSingle bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx
+  where
+    {-# INLINE contSingle #-}
+    contSingle bs idxs n maxD remD' kOff kStart kLen kHasEsc colonIdx =
+      if isTrue# (tokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
+        then (# ExpectedChar ':' (I# (tokOff# idxs colonIdx)) | #)
+        else
+          let !rawKey = RawKey bs kOff kStart kLen kHasEsc
+          in case runDecoder# (onKey rawKey) bs idxs n maxD remD' (colonIdx +# 1#) of
+               (# e | #)              -> (# prependRawKey rawKey e | #)
+               (# | (# iNext, a #) #) ->
+                 if isTrue# (iNext >=# n)
+                   then (# UnexpectedEOF | #)
+                   else if isTrue# (tokByte# bs idxs iNext ==# 0x7D#) -- '}'
+                     then (# | (# iNext +# 1#, a #) #)
+                     else (# ExpectedChar '}' (I# (tokOff# idxs iNext)) | #)
 
 -- | Sequential fixed-arity array decoder (for tuples, positional constructors,
 -- and 'Data.Talos.Options.TwoElemArray' sum encodings).
--- Threads unboxed @remDepth#@ and @isFirst@ (@1#@ / @0#@) in registers.
+-- Threads unboxed @maxDepth#@, @remDepth#@, and element index in registers.
 newtype ArraySeq a = ArraySeq
   { runArraySeq#
-      :: ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int#
+      :: ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> Int#
       -> (# JsonError | (# Int#, Int#, a #) #)
   }
 
 instance Functor ArraySeq where
   {-# INLINE fmap #-}
-  fmap f (ArraySeq g) = ArraySeq $ \bs idxs n remD i first ->
-    case g bs idxs n remD i first of
+  fmap f (ArraySeq g) = ArraySeq $ \bs idxs n maxD remD i first ->
+    case g bs idxs n maxD remD i first of
       (# e | #)               -> (# e | #)
       (# | (# i', f', a #) #) -> (# | (# i', f', f a #) #)
 
 instance Applicative ArraySeq where
   {-# INLINE pure #-}
-  pure a = ArraySeq $ \_ _ _ _ i first -> (# | (# i, first, a #) #)
+  pure a = ArraySeq $ \_ _ _ _ _ i first -> (# | (# i, first, a #) #)
   {-# INLINE (<*>) #-}
-  ArraySeq mf <*> ArraySeq ma = ArraySeq $ \bs idxs n remD i first ->
-    case mf bs idxs n remD i first of
+  ArraySeq mf <*> ArraySeq ma = ArraySeq $ \bs idxs n maxD remD i first ->
+    case mf bs idxs n maxD remD i first of
       (# e | #)               -> (# e | #)
       (# | (# i1, f1, f #) #) ->
-        case ma bs idxs n remD i1 f1 of
+        case ma bs idxs n maxD remD i1 f1 of
           (# e | #)               -> (# e | #)
           (# | (# i2, f2, a #) #) -> (# | (# i2, f2, f a #) #)
 
 instance Monad ArraySeq where
   {-# INLINE (>>=) #-}
-  ArraySeq ma >>= k = ArraySeq $ \bs idxs n remD i first ->
-    case ma bs idxs n remD i first of
+  ArraySeq ma >>= k = ArraySeq $ \bs idxs n maxD remD i first ->
+    case ma bs idxs n maxD remD i first of
       (# e | #)               -> (# e | #)
-      (# | (# i1, f1, a #) #) -> runArraySeq# (k a) bs idxs n remD i1 f1
+      (# | (# i1, f1, a #) #) -> runArraySeq# (k a) bs idxs n maxD remD i1 f1
 
 -- | Decode the next positional element inside a 'runArraySeq' block,
 -- verifying the separating comma before every element after the first.
 {-# INLINE arrayElem #-}
 arrayElem :: Decoder a -> ArraySeq a
-arrayElem (Decoder d) = ArraySeq $ \bs idxs n remD i idx# ->
+arrayElem (Decoder d) = ArraySeq $ \bs idxs n maxD remD i idx# ->
   if isTrue# (idx# ==# 0#)
     then
-      case d bs idxs n remD i of
+      case d bs idxs n maxD remD i of
         (# e | #)           -> (# prependPath (PathIndex 0) e | #)
         (# | (# i', a #) #) -> (# | (# i', 1#, a #) #)
     else
@@ -882,23 +1101,26 @@ arrayElem (Decoder d) = ArraySeq $ \bs idxs n remD i idx# ->
         else if isTrue# (tokByte# bs idxs i /=# 0x2C#) -- ','
           then (# ExpectedChar ',' (I# (tokOff# idxs i)) | #)
           else
-            case d bs idxs n remD (i +# 1#) of
+            case d bs idxs n maxD remD (i +# 1#) of
               (# e | #)           -> (# prependPath (PathIndex (I# idx#)) e | #)
               (# | (# i', a #) #) -> (# | (# i', idx# +# 1#, a #) #)
 
 -- | Run a sequential fixed-arity 'ArraySeq' over a JSON array @[e0, e1, ...]@,
 -- verifying opening @[@, exact closing @]@, and remaining container depth.
+--
+-- >>> decodeStream "[\"Kan\", 1958, true]" (runArraySeq ((,,) <$> arrayElem decodeText <*> arrayElem decodeInt <*> arrayElem decodeBool))
+-- Right ("Kan",1958,True)
 {-# INLINE runArraySeq #-}
 runArraySeq :: ArraySeq a -> Decoder a
-runArraySeq (ArraySeq body) = Decoder $ \bs idxs n remD i0 ->
+runArraySeq (ArraySeq body) = Decoder $ \bs idxs n maxD remD i0 ->
   if isTrue# (i0 >=# n)
     then (# UnexpectedEOF | #)
     else if isTrue# (tokByte# bs idxs i0 /=# 0x5B#) -- '['
       then (# ExpectedChar '[' (I# (tokOff# idxs i0)) | #)
       else if isTrue# (remD <=# 0#)
-        then (# MaxDepthExceeded defaultMaxDepth | #)
+        then (# MaxDepthExceeded (I# maxD) | #)
         else
-          case body bs idxs n (remD -# 1#) (i0 +# 1#) 0# of
+          case body bs idxs n maxD (remD -# 1#) (i0 +# 1#) 0# of
             (# e | #)                 -> (# e | #)
             (# | (# iEnd, _, a #) #) ->
               if isTrue# (iEnd >=# n)
@@ -934,9 +1156,20 @@ atFieldOptShort !keySbs valDec =
     Right
 
 -- | On-Demand single-field extractor: decodes the named field from a JSON object
--- and skips all other fields without parsing them.
+-- and skips all other fields without parsing them. Takes 'T.Text' so non-ASCII
+-- keys (e.g. @"café"@) are always UTF-8 encoded safely under @OverloadedStrings@.
+--
+-- >>> decodeStream adjunction (atField "lodge" (atField "curtains" decodeText))
+-- Right "red"
 {-# INLINE atField #-}
-atField :: BS.ByteString -> Decoder a -> Decoder a
+atField :: T.Text -> Decoder a -> Decoder a
 atField key valDec =
+  let !keySbs = SBSI.toShort (TE.encodeUtf8 key)
+  in atFieldShort keySbs valDec
+
+-- | Raw pre-encoded UTF-8 'BS.ByteString' variant of 'atField'.
+{-# INLINE atFieldUtf8 #-}
+atFieldUtf8 :: BS.ByteString -> Decoder a -> Decoder a
+atFieldUtf8 key valDec =
   let !keySbs = SBSI.toShort key
   in atFieldShort keySbs valDec

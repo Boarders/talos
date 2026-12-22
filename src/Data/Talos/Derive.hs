@@ -138,12 +138,10 @@ deriveJson opts typeName = do
 deriveFromJson :: Options -> Name -> Q [Dec]
 deriveFromJson opts typeName = do
   (tyVars, cons) <- reifyDataType typeName
+  checkInternalTagCollisions opts cons
   let tyVarNames = map tvName tyVars
       instHeadTy = foldl AppT (ConT typeName) (map VarT tyVarNames)
-      ctx        = concat
-                     [ [AppT (ConT ''FromJson) (VarT tv), AppT (ConT ''FromJsonField) (VarT tv)]
-                     | tv <- tyVarNames
-                     ]
+      ctx        = inferFromConstraints opts tyVarNames cons
 
   bodyExp <- case cons of
     []    -> [| failDecoder (CustomError "Cannot decode empty datatype") |]
@@ -442,7 +440,10 @@ genFromSumTagged opts isInternal tagField contentsField cons = do
   let tagBs    = TE.encodeUtf8 tagField
       tagStrL  = LitE (StringL (T.unpack tagField))
       conStrL  = LitE (StringL (T.unpack contentsField))
-      optsE    = [| defaultOptions { rejectUnknownFields = $(if rejectUnknownFields opts then [| True |] else [| False |]) } |]
+      optsE    = [| defaultOptions
+                      { rejectUnknownFields = $(if rejectUnknownFields opts then [| True |] else [| False |])
+                      , rejectDuplicateKeys = $(if rejectDuplicateKeys opts then [| True |] else [| False |])
+                      } |]
   matches <- mapM (\c -> do
     let tagStr = constructorTagModifier opts (nameBase (conNameOf c))
     rhs <- case c of
@@ -460,7 +461,7 @@ genFromSumTagged opts isInternal tagField contentsField cons = do
   errExp <- [| failDecoder (CustomError ("Unknown constructor tag: " <> $(varE tagVar))) |]
   let tagCaseExp = CaseE (AppE (VarE 'T.unpack) (VarE tagVar)) (matches ++ [Match WildP (NormalB errExp) []])
   [| do
-       $(varP tagVar) <- lookAhead (atField (TE.encodeUtf8 (T.pack $(pure tagStrL))) decodeText)
+       $(varP tagVar) <- lookAhead (atField (T.pack $(pure tagStrL)) decodeText)
        $(pure tagCaseExp)
    |]
 
@@ -494,19 +495,16 @@ genFromSumUntagged opts cons = do
 deriveToJson :: Options -> Name -> Q [Dec]
 deriveToJson opts typeName = do
   (tyVars, cons) <- reifyDataType typeName
+  checkInternalTagCollisions opts cons
   let tyVarNames = map tvName tyVars
       instHeadTy = foldl AppT (ConT typeName) (map VarT tyVarNames)
-      ctx        = concat
-                     [ if omitNothingFields opts
-                         then [AppT (ConT ''ToJson) (VarT tv), AppT (ConT ''ToJsonField) (VarT tv)]
-                         else [AppT (ConT ''ToJson) (VarT tv)]
-                     | tv <- tyVarNames
-                     ]
+      ctx        = inferToConstraints opts tyVarNames cons
 
   clauses <- case cons of
     [] -> do
       v <- newName "v"
-      pure [Clause [VarP v] (NormalB (CaseE (VarE v) [])) []]
+      body <- [| seq $(varE v) (error "ToJson: cannot encode empty datatype") |]
+      pure [Clause [VarP v] (NormalB body) []]
     [con] -> do
       c <- genToSingleClause opts con
       pure [c]
@@ -688,3 +686,95 @@ wrapPayload opts tagStr payloadE = case sumEncoding opts of
 tvName :: TyVarBndr flag -> Name
 tvName (PlainTV n _)    = n
 tvName (KindedTV n _ _) = n
+
+-- | Fail at compile time if an 'InternallyTagged' sum has a record constructor
+-- whose JSON field name collides with the tag field.
+checkInternalTagCollisions :: Options -> [ConModel] -> Q ()
+checkInternalTagCollisions opts cons =
+  case sumEncoding opts of
+    InternallyTagged tf _
+      | length cons > 1 && not (all isNullaryCon cons && allNullaryToStringTag opts) ->
+          let tagStr = T.unpack tf
+              checkCon = \case
+                ConRecord _ [_] | unwrapUnaryRecords opts -> pure ()
+                ConRecord cn fields ->
+                  case [orig | (orig, _) <- fields, fieldLabelModifier opts orig == tagStr] of
+                    [] -> pure ()
+                    (orig:_) ->
+                      fail $
+                        "talos TH deriver: InternallyTagged tag field "
+                          ++ show tagStr
+                          ++ " collides with record field "
+                          ++ show orig
+                          ++ " in constructor "
+                          ++ nameBase cn
+                _ -> pure ()
+          in mapM_ checkCon cons
+    _ -> pure ()
+
+-- | Collect `(isRecordField, fieldType)` pairs from all constructors.
+collectFieldTypes :: Options -> [ConModel] -> [(Bool, Type)]
+collectFieldTypes opts = concatMap $ \case
+  ConNullary _             -> []
+  ConUnaryPos _ t          -> [(False, t)]
+  ConPositional _ ts       -> [(False, t) | t <- ts]
+  ConRecord _ [(_, t)]
+    | unwrapUnaryRecords opts -> [(False, t)]
+  ConRecord _ fields       -> [(True, t) | (_, t) <- fields]
+
+-- | Extract the head type and argument spine of nested 'AppT'.
+splitAppT :: Type -> (Type, [Type])
+splitAppT = go []
+  where
+    go acc (AppT f x) = go (x : acc) f
+    go acc (SigT t _) = go acc t
+    go acc (ParensT t) = go acc t
+    go acc t          = (t, acc)
+
+-- | Collect free type variables and higher-kinded applications (`f a ...`)
+-- mentioning any of `tyVarNames`.
+-- Returns `(directRecordTypeAtoms, generalTypeAtoms)`.
+collectPolymorphicUses :: [Name] -> [(Bool, Type)] -> ([Type], [Type])
+collectPolymorphicUses tyVarNames fields =
+  let (recTs, genTs) = foldr step ([], []) fields
+  in (nubEq recTs, nubEq genTs)
+  where
+    step (isRec, ty) (rs, gs) =
+      case splitAppT ty of
+        (VarT v, []) | v `elem` tyVarNames ->
+          if isRec then (VarT v : rs, gs) else (rs, VarT v : gs)
+        (VarT f, args) | f `elem` tyVarNames ->
+          let appTy = foldl AppT (VarT f) args
+          in if isRec then (appTy : rs, gs) else (rs, appTy : gs)
+        (ConT c, [inner]) | c == ''Maybe && isRec ->
+          (rs, collectGeneral inner ++ gs)
+        _ ->
+          (rs, collectGeneral ty ++ gs)
+
+    collectGeneral :: Type -> [Type]
+    collectGeneral ty = case splitAppT ty of
+      (VarT v, [])   | v `elem` tyVarNames -> [VarT v]
+      (VarT f, args) | f `elem` tyVarNames -> [foldl AppT (VarT f) args]
+      (_, args)                            -> concatMap collectGeneral args
+
+    nubEq :: Eq a => [a] -> [a]
+    nubEq []     = []
+    nubEq (x:xs) = x : nubEq (filter (/= x) xs)
+
+inferFromConstraints :: Options -> [Name] -> [ConModel] -> Cxt
+inferFromConstraints opts tyVarNames cons =
+  let (recTs, genTs) = collectPolymorphicUses tyVarNames (collectFieldTypes opts cons)
+  in [AppT (ConT ''FromJsonField) t | t <- recTs]
+       ++ [AppT (ConT ''FromJson) t | t <- genTs]
+
+inferToConstraints :: Options -> [Name] -> [ConModel] -> Cxt
+inferToConstraints opts tyVarNames cons =
+  let (recTs, genTs) = collectPolymorphicUses tyVarNames (collectFieldTypes opts cons)
+      allTs          = nubEq (recTs ++ genTs)
+      fieldCxt       = if omitNothingFields opts
+                         then [AppT (ConT ''ToJsonField) t | t <- recTs]
+                         else []
+  in [AppT (ConT ''ToJson) t | t <- allTs] ++ fieldCxt
+  where
+    nubEq []     = []
+    nubEq (x:xs) = x : nubEq (filter (/= x) xs)

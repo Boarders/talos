@@ -18,6 +18,7 @@ import Data.Word (Word64)
 import GHC.Generics (Generic)
 import System.Directory (doesFileExist)
 import Test.Minefield (minefieldTests)
+import Test.Oracle (oracleTests)
 import Test.Properties.Audit (auditTests)
 import Test.Properties.Differential (differentialTests)
 import Test.Properties.Ergonomics (ergonomicsTests)
@@ -223,7 +224,8 @@ main = do
     , deriverTests
     , mf
     , testGroup "Hedgehog Properties & Minefield Fuzzer"
-        [ roundTripTests
+        [ oracleTests
+        , roundTripTests
         , scanPropertyTests
         , differentialTests
         , genericsAndTypesTests

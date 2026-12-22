@@ -74,11 +74,11 @@ data Event
 Read and write JSON directly:
 
 ```haskell
-let ev = Move { x = 10, y = 25, label = Just "player-1" }
+let ev = Move { x = 315, y = 253, label = Just "cooper" }
 
 -- Encode (SIMD-accelerated UTF-8 string escaping)
 let bytes = encode ev
--- "{\"Move\":{\"x\":10,\"y\":25,\"label\":\"player-1\"}}"
+-- "{\"Move\":{\"x\":315,\"y\":253,\"label\":\"cooper\"}}"
 
 -- Decode (single-pass On-Demand, no intermediate AST)
 case decode @Event bytes of
@@ -95,7 +95,7 @@ $(deriveJson defaultOptions { fieldLabelModifier = camelToSnake . drop 2 } ''MyR
 There is also support for ad-hoc extraction without defining types, query directly with [RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901) JSON Pointer:
 
 ```haskell
-decodeStream (fromByteString bs) (atPointerText "/statuses/0/user/screen_name" decodeText)
+decodeStream bs (atPointerText "/statuses/0/user/screen_name" decodeText)
 ```
 
 For gradual adoption alongside existing `aeson` codebases, see the companion [`talos-aeson`](talos-aeson/README.md) package (`ViaAeson`, `ViaTalos`, zero-copy `toAesonEncoding`, and SIMD `decodeAesonValue`).
@@ -148,13 +148,13 @@ Pull out nested object fields or fixed array indices directly inside a `Generica
 -- Example input:
 -- {
 --   "retweet_count": 12,
---   "user":       { "id": 7, "screen_name": "ada", "followers": 1200 },
---   "source":     { "app": "web", "version": 3 },
---   "primaryTag": [ "haskell", "simd", "ghc10" ],
---   "region":     { "geo": { "country": "UK", "city": "London" } }
+--   "user":       { "id": 315, "screen_name": "cooper", "followers": 2530 },
+--   "source":     { "app": "dictaphone", "version": 3 },
+--   "primaryTag": [ "bluerose", "garmonbozia", "silencio" ],
+--   "region":     { "geo": { "country": "US", "city": "Twin Peaks" } }
 -- }
 -- Decodes to:
--- TweetSummary 12 (At "ada") (AtOpt (Just "web")) (AtIndex "haskell") (AtPath "UK")
+-- TweetSummary 12 (At "cooper") (AtOpt (Just "dictaphone")) (AtIndex "bluerose") (AtPath "US")
 data TweetSummary = TweetSummary
   { retweet_count :: !Int64
   , user          :: !(At "screen_name" Text)        -- descends into "user" -> "screen_name"
@@ -175,12 +175,16 @@ Suppose you have an API payload with nested objects and extra fields you do not 
 {
   "meta": { "api_version": 2, "cursor": "eyJwYWdlIjoxfQ==" },
   "statuses": [
-    { "id": 101, "retweet_count": 14, "lang": "en", "text": "where my analytic engine heads at?",
-      "user": { "id": 7, "screen_name": "ada", "followers": 1200 } },
-    { "id": 102, "retweet_count": 82, "lang": "en", "text": "you can just walk out",
-      "user": { "id": 9, "screen_name": "grace", "followers": 4500 } },
-    { "id": 103, "retweet_count": 5,  "lang": "ja", "text": "速い JSON",
-      "user": { "id": 7, "screen_name": "ada", "followers": 1200 } }
+    { "id": 101, "retweet_count": 42, "lang": "en", "text": "Diane, 11:30 AM, February 24th. Entering the town of Twin Peaks.",
+      "user": { "id": 315, "screen_name": "cooper", "followers": 2530 } },
+    { "id": 102, "retweet_count": 95, "lang": "en", "text": "my log has something to tell you about this JSON",
+      "user": { "id": 108, "screen_name": "loglady", "followers": 4300 } },
+    { "id": 103, "retweet_count": 18, "lang": "en", "text": "the hallway on Ash Tree Lane is a quarter inch wider on the inside",
+      "user": { "id": 55,  "screen_name": "zampano", "followers": 550 } },
+    { "id": 104, "retweet_count": 12, "lang": "de", "text": "7 + 5 = 12",
+      "user": { "id": 1781, "screen_name": "kant", "followers": 1787 } },
+    { "id": 105, "retweet_count": 8,  "lang": "ja", "text": "すべての概念はKan拡張である",
+      "user": { "id": 1971, "screen_name": "maclane", "followers": 1958 } }
   ]
 }
 ```
@@ -212,7 +216,7 @@ data Tweet = Tweet
 
 -- Folds over the "statuses" array in the JSON payload above (skipping "meta",
 -- "id", "lang", "user.id", and "user.followers"):
---   { "meta": {...}, "statuses": [{ "retweet_count": 14, "text": "...", "user": { "screen_name": "ada", ... } }, ...] }
+--   { "meta": {...}, "statuses": [{ "retweet_count": 42, "text": "...", "user": { "screen_name": "cooper", ... } }, ...] }
 -- Compute count, mean retweets, and the most-retweeted tweet in ONE pass:
 decodeTweetStats :: Decoder (Int, Maybe Double, Maybe Tweet)
 decodeTweetStats = foldField "statuses" decodeJson $
@@ -221,10 +225,10 @@ decodeTweetStats = foldField "statuses" decodeJson $
        <*> maximumByF retweet_count
 
 -- Run over a ByteString:
--- decodeStream (fromByteString jsonBytes) decodeTweetStats
---   == Right ( 3
---            , Just 33.666666666666664
---            , Just (Tweet 82 (At "grace") "you can just walk out")
+-- decodeStream jsonBytes decodeTweetStats
+--   == Right ( 5
+--            , Just 35.0
+--            , Just (Tweet 95 (At "loglady") "my log has something to tell you about this JSON")
 --            )
 ```
 
@@ -253,11 +257,12 @@ flatTweetDecoder = runObjectQuery $
     <*> field "text"
 
 -- Compose directly with Fold to stream & filter in one pass:
--- decodeStream (fromByteString jsonBytes) $
+-- decodeStream jsonBytes $
 --   foldField "statuses" flatTweetDecoder $
---     filterF (\t -> ftRetweets t >= 10) toListF
---   == Right [ FlatTweet 7 "ada"   Nothing 14 "where my analytic engine heads at?"
---            , FlatTweet 9 "grace" Nothing 82 "you can just walk out"
+--     filterF (\t -> ftRetweets t >= 15) toListF
+--   == Right [ FlatTweet 315 "cooper"  Nothing 42 "Diane, 11:30 AM, February 24th. Entering the town of Twin Peaks."
+--            , FlatTweet 108 "loglady" Nothing 95 "my log has something to tell you about this JSON"
+--            , FlatTweet 55  "zampano" Nothing 18 "the hallway on Ash Tree Lane is a quarter inch wider on the inside"
 --            ]
 ```
 
@@ -305,9 +310,9 @@ decodeOrders = foldFieldM "orders" orderQ (generalizeFold toListF)
         <*> fieldT "qty"
 
 -- Run with a catalog in ReaderT (Either Text):
--- let catalog = M.fromList [(42, "Mechanical Keyboard"), (99, "USB-C Hub")]
--- runReaderT (decodeStreamT (fromByteString ordersJson) decodeOrders) catalog
---   == Right (Right [Order 1 "Mechanical Keyboard" 2, Order 2 "USB-C Hub" 1])
+-- let catalog = M.fromList [(42, "Cherry Pie"), (99, "Damn Fine Coffee")]
+-- runReaderT (decodeStreamT ordersJson decodeOrders) catalog
+--   == Right (Right [Order 1 "Cherry Pie" 2, Order 2 "Damn Fine Coffee" 1])
 ```
 
 `FoldM m a b` also composes effectful sinks (`mapM_F`) with pure folds (`generalizeFold lengthF`) in a single streaming pass.
@@ -375,6 +380,8 @@ Long minified single-line payloads are automatically windowed around the failing
 ### __conduit__
 
 ```haskell
+{-# LANGUAGE LambdaCase #-}
+
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Conduit (ConduitT, await, yield)
@@ -395,6 +402,8 @@ ndjsonConduit parser dec = loop emptyNdjsonCarry
 ### __pipes__
 
 ```haskell
+{-# LANGUAGE LambdaCase #-}
+
 import Control.Monad.IO.Class (liftIO)
 import Data.ByteString (ByteString)
 import Data.Talos
@@ -434,7 +443,7 @@ The SIMD implementation is isolated behind two internal modules (`Data.Talos.Int
 | Cabal flag | Implementation | When to use |
 | :--- | :--- | :--- |
 | *(default, `+simd`)* | Pure Haskell 128-bit `Word8X16#` primops (`backends/scan-simd/`, `backends/encode-simd/`) | **Default.** Zero FFI, zero C toolchain, fast out of the box. |
-| `-f-simd` | Pure Haskell 64-bit SWAR (`backends/scan-swar/`, `backends/encode-swar/`) | GHCi bytecode (`cabal repl --flags=-simd`), HLS on GHC 9.x, or non-SIMD targets. |
+| `-f-simd` | Pure Haskell 64-bit SWAR (`backends/scan-swar/`, `backends/encode-swar/`) | GHCi bytecode (`cabal repl --flags=-simd`) or portable non-SIMD builds (still requires GHC >= 10.0). |
 | `-f+c-simd` | Opt-in **decode-only** C intrinsics FFI (`backends/scan-c/`, `cbits/talos_simd.c`) | Maximum decode structural-scan & non-ASCII UTF-8 throughput via ARM64 NEON (`TBL`/`ADDP`/`CMEQ`) or x86_64 AVX2/SSSE3 (`PSHUFB`/`PMOVMSKB`/`PCLMULQDQ`). |
 
 > **Note:** `-f+c-simd` is **only used for decoding** (structural scanning and UTF-8 validation). Encoding is always pure Haskell as it was measured to run ~5–8% faster than using C FFI for the same purposes.
@@ -453,7 +462,7 @@ As soon as GHC exposes these missing SIMD primops natively, `cbits/talos_simd.c`
 ## Requirements, Memory & GHCi Notes
 
 - **GHC >= 10.0** (uses GHC 10's 128-bit bitwise SIMD primops; zero `-XCPP`).
-- **Zero-copy `Text` slicing**: unescaped JSON strings are sliced directly from the input `PaddedBuffer` in O(1) with zero copying. If you extract a few small `Text` values from a multi-megabyte document and retain them long-term, call `Data.Text.copy` to allow GC to release the backing `PaddedBuffer`.
+- **Zero-copy `Text` slicing**: unescaped JSON strings are sliced directly from the input `PaddedBuffer` in O(1) with zero copying. If you retain decoded `Text` values long-term—especially across streaming NDJSON batches in `foldNdjsonFile` / `foldNdjsonHandle`, where retaining one slice per 1 MiB batch pins the entire batch buffer—use `decodeTextCopy` (or call `Data.Text.copy`) so GC can immediately release old `PaddedBuffer`s.
 - **GHCi**: GHC 10's bytecode interpreter does not execute SIMD primops directly. For `cabal repl`, either pass `--repl-options=-fobject-code` or build with the pure 64-bit SWAR fallback flag:
 
 ```bash

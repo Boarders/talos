@@ -45,6 +45,7 @@ scanSimdInto (PaddedBuffer ba _ paddedLen) dst = do
     (-2) -> pure (Left UnescapedControlChar)
     (-3) -> pure (Left InvalidUtf8)
     (-4) -> pure (Left EmptyInput)
+    (-5) -> pure (Left InputTooLarge)
     cnt  -> IO $ \s ->
       case unsafeFreezeByteArray# dst s of
         (# s', frozen #) -> (# s', Right (StructuralIndex frozen (fromIntegral cnt)) #)

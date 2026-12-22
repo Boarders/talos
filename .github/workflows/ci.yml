@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     name: ${{ matrix.os }} / GHC ${{ matrix.ghc }} (${{ matrix.backend }})
@@ -19,6 +23,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Checkout JSONTestSuite corpus (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: nst/JSONTestSuite
+          ref: 1ef36fa01286573e846ac449e8683f8833c5b26a
+          path: reference/JSONTestSuite
+
+      - name: Checkout simdjson jsonexamples (pinned, sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: simdjson/simdjson
+          ref: a84b9779e75d876149a883d647e8e0312ebf3886
+          path: reference/simdjson
+          sparse-checkout: |
+            jsonexamples
 
       - name: Setup Haskell (GHC & Cabal)
         uses: haskell-actions/setup@v2
@@ -46,21 +66,31 @@ jobs:
           cabal test all -w ghc --test-show-details=direct
           cabal build bench:talos-bench -w ghc
 
+      - name: Build with DWARF debug info (-g2)
+        if: matrix.backend == 'simd'
+        run: |
+          cabal build lib:talos lib:talos-aeson -w ghc --ghc-options="-g2" --builddir=dist-g2
+
       - name: Build & test (64-bit SWAR fallback, -f-simd)
         if: matrix.backend == 'swar'
         run: |
-          cabal test talos-test talos-readme-examples -w ghc --flags="-simd" --builddir=dist-swar --test-show-details=direct
+          cabal test all -w ghc --flags="-simd" --builddir=dist-swar --test-show-details=direct
 
       - name: Build & test (opt-in decode-only C SIMD FFI, -f+c-simd)
         if: matrix.backend == 'c-simd'
         run: |
-          cabal test talos-test talos-readme-examples -w ghc --flags="+c-simd" --builddir=dist-c-simd --test-show-details=direct
+          cabal test all -w ghc --flags="+c-simd" --builddir=dist-c-simd --test-show-details=direct
           cabal build bench:talos-bench -w ghc --flags="+c-simd" --builddir=dist-c-simd
 
-      - name: Cabal check, Haddock & sdist
+      - name: Cabal check, Haddock & sdist unpack verification
         if: matrix.backend == 'simd'
         run: |
           cabal check
           (cd talos-aeson && cabal check)
           cabal haddock all -w ghc
           cabal sdist all
+          mkdir -p /tmp/sdist-verify
+          tar -xzf dist-newstyle/sdist/talos-*.tar.gz -C /tmp/sdist-verify
+          tar -xzf dist-newstyle/sdist/talos-aeson-*.tar.gz -C /tmp/sdist-verify
+          printf "packages:\n  talos-*/talos.cabal\n  talos-aeson-*/talos-aeson.cabal\n\nallow-newer: *\n\npackage hashable\n  ghc-options: -package ghc-bignum\n" > /tmp/sdist-verify/cabal.project
+          (cd /tmp/sdist-verify && cabal build all -w ghc)

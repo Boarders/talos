@@ -3,7 +3,7 @@
 -- | /Internal module — exported for power users (e.g. for @DerivingVia@), not covered by PVP stability guarantees./
 --
 -- SWAR-only structural scan stub selected when Cabal flag @-f-simd@ is passed
--- (useful for GHCi bytecode execution, HLS on GHC 9.x, or SWAR-only testing). Zero CPP.
+-- (useful for GHCi bytecode execution or portable SWAR-only builds). Zero CPP.
 module Data.Talos.Internal.Scan.Simd
   ( simdAvailable
   , scanSimdInto

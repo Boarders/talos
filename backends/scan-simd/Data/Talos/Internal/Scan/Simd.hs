@@ -2,6 +2,10 @@
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE UnboxedTuples #-}
+-- Work around GHC 10 DWARF debug info (-g1/-g2/-g3) inserting source-note ticks
+-- around integer literals inside shuffleWord8X16#, which causes GHC's backend
+-- to reject them ("Vector shuffle: shuffle indices must be literals, 0 <= i < 32").
+{-# OPTIONS_GHC -g0 #-}
 
 -- | /Internal module — exported for power users (e.g. for @DerivingVia@), not covered by PVP stability guarantees./
 --

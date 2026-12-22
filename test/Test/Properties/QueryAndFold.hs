@@ -9,6 +9,7 @@ module Test.Properties.QueryAndFold
   ( queryAndFoldTests
   ) where
 
+import Control.Exception (bracket)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BSB
 import qualified Data.ByteString.Char8 as BS8
@@ -63,7 +64,7 @@ data ItemRec = ItemRec
     deriving (FromJson, ToJson) via (Generically ItemRec)
 
 decBS :: BS.ByteString -> Decoder a -> Either JsonError a
-decBS bs = decodeStream (fromByteString bs)
+decBS = decodeStream
 
 --------------------------------------------------------------------------------
 -- 1. Type-level path projections (At, AtOpt, AtPath, AtIndex)
@@ -202,13 +203,42 @@ objectQueryTests = testGroup "Applicative Single-Pass ObjectQuery"
       assertEqual "ObjectQuery dup missing" (Left (MissingField "user.name")) (decBS dupPartial qReq)
       assertEqual "ObjectQueryT dup partial"
         (Identity (Right (Just 2, Nothing)))
-        (decodeStreamT (fromByteString dupPartial) qOptT)
+        (decodeStreamT dupPartial qOptT)
       assertEqual "ObjectQueryT dup null"
         (Identity (Right (Nothing, Nothing)))
-        (decodeStreamT (fromByteString dupNull) qOptT)
+        (decodeStreamT dupNull qOptT)
       assertEqual "ObjectQueryT dup missing"
         (Identity (Left (MissingField "user.name")))
-        (decodeStreamT (fromByteString dupPartial) qReqT)
+        (decodeStreamT dupPartial qReqT)
+
+  , testCase "ObjectQuery / ObjectQueryT / decodeNullableT reject malformed 'n*' literals (nope, nul, nan)" $ do
+      let qOpt  = runObjectQuery  (fieldOptPath  @Int64 ["user", "id"])
+          qOptT = runObjectQueryT (fieldOptPathT @Int64 ["user", "id"])
+          badNulls = ["nope", "nul", "nullify", "nan", "n"]
+      mapM_ (\tok -> do
+        let objBs = "{\"user\":" <> tok <> "}"
+        assertBool ("ObjectQuery rejects " ++ show tok) (isLeft (decBS objBs qOpt))
+        assertBool ("ObjectQueryT rejects " ++ show tok) (isLeft (runIdentity (decodeStreamT objBs qOptT)))
+        assertBool ("decodeNullableT rejects " ++ show tok) (isLeft (runIdentity (decodeStreamT tok (decodeNullableT (liftDecoder decodeInt64)))))
+        ) badNulls
+
+  , testCase "ObjectQuery & ObjectQueryT merge QMulti with nested QSubObject & reject empty paths" $ do
+      let qMulti = runObjectQuery $
+            (,,)
+              <$> field @JsonValue "user"
+              <*> fieldPath @Int64 ["user", "id"]
+              <*> fieldPath @T.Text ["user", "name"]
+          qMultiT = runObjectQueryT $
+            (,,)
+              <$> fieldT @JsonValue "user"
+              <*> fieldPathT @Int64 ["user", "id"]
+              <*> fieldPathT @T.Text ["user", "name"]
+          js = "{\"user\":{\"id\":315,\"name\":\"Cooper\"}}"
+          expVal = (JValObject [("id", JValNumber 315), ("name", JValString "Cooper")], 315, "Cooper")
+      assertEqual "ObjectQuery QMulti + QSubObject" (Right expVal) (decBS js qMulti)
+      assertEqual "ObjectQueryT QMultiT + QSubObjectT" (Identity (Right expVal)) (decodeStreamT js qMultiT)
+      assertBool "empty fieldPath rejected" (isLeft (decBS js (runObjectQuery (fieldPath @Int64 []))))
+      assertBool "empty fieldPathT rejected" (isLeft (runIdentity (decodeStreamT js (runObjectQueryT (fieldPathT @Int64 [])))))
   ]
 
 --------------------------------------------------------------------------------
@@ -273,7 +303,7 @@ prop_foldNdjsonAndMany = property $ do
       pb     = fromByteString ndjson
       fld    = (,,) <$> lengthF <*> sumByF irId <*> maximumByF irId
       expected = foldList fld items
-  foldManyF pb (decodeJson @ItemRec) fld === Right expected
+  foldManyF ndjson (decodeJson @ItemRec) fld === Right expected
   resIO <- evalIO $ do
     p <- newParser (max 64 (BS.length ndjson))
     foldManyWithF p pb (decodeJson @ItemRec) fld
@@ -282,12 +312,13 @@ prop_foldNdjsonAndMany = property $ do
   -- File streaming fold via foldNdjsonFileF
   resFile <- evalIO $ do
     tmpDir <- getTemporaryDirectory
-    (fp, h) <- openTempFile tmpDir "talos-fold-ndjson.jsonl"
-    BS.hPut h ndjson
-    hClose h
-    r <- foldNdjsonFileF fp (decodeJson @ItemRec) fld
-    removeFile fp
-    pure r
+    bracket
+      (do (fp, h) <- openTempFile tmpDir "talos-fold-ndjson.jsonl"
+          BS.hPut h ndjson
+          hClose h
+          pure fp)
+      removeFile
+      (\fp -> foldNdjsonFileF fp (decodeJson @ItemRec) fld)
   resFile === Right expected
 
 prop_objectQueryMatchesRecord :: Property
@@ -348,7 +379,7 @@ prop_objectQueryMatchesRecord = withTests 250 $ property $ do
           <*> fieldPathT ["nested", "score"]
           <*> fieldOptPathT ["nested", "tag"]
   decBS bs (foldArray itemQ toListF) === Right items
-  runIdentity (decodeStreamT (fromByteString bs) (foldArrayM itemQT (generalizeFold toListF))) === Right items
+  runIdentity (decodeStreamT bs (foldArrayM itemQT (generalizeFold toListF))) === Right items
 
 queryAndFoldTests :: TestTree
 queryAndFoldTests = testGroup "Data.Talos.Query & Data.Talos.Fold"

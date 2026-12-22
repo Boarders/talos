@@ -168,6 +168,91 @@ data PatchTh = PatchTh
   , ptTag  :: !(Maybe Bool)
   } deriving stock (Show, Eq)
 
+-- TH coverage across all remaining SumEncodings, rejectDuplicateKeys,
+-- unwrapUnaryRecords, allNullaryToStringTag = False, newtype, empty data,
+-- phantom type parameter, and higher-kinded type parameter.
+data ThEventInternal
+  = ThIntPing
+  | ThIntWrap !Int64
+  | ThIntMove { thIntX :: !Int64, thIntY :: !Int64 }
+  deriving stock (Show, Eq, Generic)
+
+$(deriveJson defaultOptions
+    { constructorTagModifier = drop 5
+    , fieldLabelModifier     = stripPrefixLower 5
+    , sumEncoding            = InternallyTagged "type" "data"
+    , rejectDuplicateKeys    = True
+    } ''ThEventInternal)
+
+data ThEventAdjacent
+  = ThAdjPing
+  | ThAdjWrap !Int64
+  | ThAdjMove { thAdjX :: !Int64, thAdjY :: !Int64 }
+  deriving stock (Show, Eq, Generic)
+
+$(deriveJson defaultOptions
+    { constructorTagModifier = drop 5
+    , fieldLabelModifier     = stripPrefixLower 5
+    , sumEncoding            = AdjacentlyTagged "t" "c"
+    , rejectDuplicateKeys    = True
+    } ''ThEventAdjacent)
+
+data ThEventTwoElem
+  = ThTwoPing
+  | ThTwoWrap !Int64
+  | ThTwoMove { thTwoX :: !Int64, thTwoY :: !Int64 }
+  deriving stock (Show, Eq, Generic)
+
+$(deriveJson defaultOptions
+    { constructorTagModifier = drop 5
+    , fieldLabelModifier     = stripPrefixLower 5
+    , sumEncoding            = TwoElemArray
+    } ''ThEventTwoElem)
+
+data ThEventUntagged
+  = ThUntNull
+  | ThUntInt !Int64
+  | ThUntText !T.Text
+  deriving stock (Show, Eq, Generic)
+
+$(deriveJson defaultOptions { sumEncoding = Untagged } ''ThEventUntagged)
+
+data ThEnumWrapped = ThEwA | ThEwB
+  deriving stock (Show, Eq, Enum, Bounded, Generic)
+
+$(deriveJson defaultOptions
+    { allNullaryToStringTag = False
+    , sumEncoding           = InternallyTagged "kind" "val"
+    } ''ThEnumWrapped)
+
+data ThUnaryUnwrapped = ThUnaryUnwrapped { thUuVal :: !Int64 }
+  deriving stock (Show, Eq, Generic)
+
+$(deriveJson defaultOptions { unwrapUnaryRecords = True } ''ThUnaryUnwrapped)
+
+newtype ThNewtype = ThNewtype Int64
+  deriving stock (Show, Eq)
+
+$(deriveJson defaultOptions ''ThNewtype)
+
+-- Empty datatype derived via TH without requiring -XEmptyCase at the splice site
+data ThEmpty
+  deriving stock (Show, Eq)
+
+$(deriveJson defaultOptions ''ThEmpty)
+
+-- Phantom polymorphic type (no FromJson/ToJson constraint on phantom `a`!)
+data ThPhantom a = ThPhantom { thPhId :: !Int64 }
+  deriving stock (Show, Eq)
+
+$(deriveJson defaultOptions ''ThPhantom)
+
+-- Higher-kinded polymorphic type (`f :: Type -> Type`, must NOT emit `FromJson f`!)
+data ThHkd f a = ThHkd { thHkdVal :: !(f a) }
+  deriving stock (Show, Eq)
+
+$(deriveJson defaultOptions ''ThHkd)
+
 $(deriveJson defaultOptions
     { fieldLabelModifier = stripPrefixLower 2
     , omitNothingFields  = True
@@ -252,7 +337,7 @@ prop_generics_all_shapes = withTests 250 $ property $ do
   decode @UnaryRec (encode ur) === Right ur
   let unwrapOpts = defaultOptions { unwrapUnaryRecords = True }
       bsUnwrapped = LBS.toStrict (BSB.toLazyByteString (toBuilder (genericToEncodingWith unwrapOpts ur)))
-  decodeStream (fromByteString bsUnwrapped) (genericDecodeJsonWith unwrapOpts) === Right ur
+  decodeStream bsUnwrapped (genericDecodeJsonWith unwrapOpts) === Right ur
 
   -- positional product (Generically vs TH parity)
   i <- forAll (Gen.int64 (Range.linearFrom 0 (-100000) 100000))
@@ -294,7 +379,7 @@ prop_all_sum_encodings = withTests 250 $ property $ do
   let checkOpts opts = do
         let bs = LBS.toStrict (BSB.toLazyByteString (toBuilder (genericToEncodingWith opts ev)))
         H.annotate (BS8.unpack bs)
-        decodeStream (fromByteString bs) (genericDecodeJsonWith opts) === Right ev
+        decodeStream bs (genericDecodeJsonWith opts) === Right ev
 
   checkOpts defaultOptions { sumEncoding = ExternallyTagged }
   checkOpts defaultOptions { sumEncoding = InternallyTagged "type" "data" }
@@ -307,7 +392,7 @@ prop_all_sum_encodings = withTests 250 $ property $ do
   u <- forAll genUntaggedUnion
   let untaggedOpts = defaultOptions { sumEncoding = Untagged }
       uBs = LBS.toStrict (BSB.toLazyByteString (toBuilder (genericToEncodingWith untaggedOpts u)))
-  decodeStream (fromByteString uBs) (genericDecodeJsonWith untaggedOpts) === Right u
+  decodeStream uBs (genericDecodeJsonWith untaggedOpts) === Right u
 
 -- | Nested Maybe property tests:
 --   1. 2-level PATCH records (`Maybe (Maybe a)` with `omitNothingFields = True`)
@@ -327,7 +412,7 @@ prop_nested_maybe = withTests 300 $ property $ do
       bsTh  = encode pTh
 
   bsGen === bsTh
-  decodeStream (fromByteString bsGen) (genericDecodeJsonWith opts) === Right pGen
+  decodeStream bsGen (genericDecodeJsonWith opts) === Right pGen
   decode @PatchTh bsTh === Right pTh
 
   -- Verify concrete 3-state encoding distinction for mName:
@@ -482,18 +567,18 @@ unitEdgeCaseTests = testGroup "Generics, Nested Maybe & Bounds Unit Tests"
           raw  = "{\"evY\":20,\"evX\":10,\"type\":\"EvMove\"}"
       assertEqual "out-of-order record tag"
         (Right (EvMove 10 20 Nothing))
-        (decodeStream (fromByteString raw) (genericDecodeJsonWith opts))
+        (decodeStream raw (genericDecodeJsonWith opts))
       let rawWrap = "{\"data\":99,\"type\":\"EvWrap\"}"
       assertEqual "out-of-order contents tag"
         (Right (EvWrap 99))
-        (decodeStream (fromByteString rawWrap) (genericDecodeJsonWith opts))
+        (decodeStream rawWrap (genericDecodeJsonWith opts))
 
   , testCase "AdjacentlyTagged handles out-of-order tag after contents" $ do
       let opts = defaultOptions { sumEncoding = AdjacentlyTagged "t" "c", rejectUnknownFields = True }
           raw  = "{\"c\":{\"evX\":5,\"evY\":6,\"evLabel\":\"ok\"},\"t\":\"EvMove\"}"
       assertEqual "adjacent out-of-order"
         (Right (EvMove 5 6 (Just "ok")))
-        (decodeStream (fromByteString raw) (genericDecodeJsonWith opts))
+        (decodeStream raw (genericDecodeJsonWith opts))
 
   , testCase "Nested TaggedMaybe explicit 3-level distinction" $ do
       let v0, v1, v2, v3 :: TaggedMaybe (TaggedMaybe (TaggedMaybe Int64))
@@ -536,6 +621,58 @@ unitEdgeCaseTests = testGroup "Generics, Nested Maybe & Bounds Unit Tests"
       assertBool "Float overflow" (isLeft (decode @Float "1e39"))
       assertBool "Char len 2"     (isLeft (decode @Char "\"ab\""))
       assertBool "NonEmpty []"    (isLeft (decode @(NonEmpty Int) "[]"))
+
+  , testCase "TH derives all SumEncodings, rejectDuplicateKeys on tagged sums, unwrapUnaryRecords, phantom & HKD" $ do
+      -- InternallyTagged, AdjacentlyTagged, TwoElemArray, Untagged TH round-trips
+      mapM_ (\v -> assertEqual (show v) (Right v) (decode @ThEventInternal (encode v)))
+        [ThIntPing, ThIntWrap 42, ThIntMove 1 2]
+      mapM_ (\v -> assertEqual (show v) (Right v) (decode @ThEventAdjacent (encode v)))
+        [ThAdjPing, ThAdjWrap 42, ThAdjMove 1 2]
+      mapM_ (\v -> assertEqual (show v) (Right v) (decode @ThEventTwoElem (encode v)))
+        [ThTwoPing, ThTwoWrap 42, ThTwoMove 1 2]
+      mapM_ (\v -> assertEqual (show v) (Right v) (decode @ThEventUntagged (encode v)))
+        [ThUntNull, ThUntInt 7, ThUntText "hi"]
+
+      -- rejectDuplicateKeys honored on tagged sums (nullary & contents!) in BOTH TH and Generics
+      let dupNullary = "{\"type\":\"Ping\",\"type\":\"Ping\"}"
+          dupWrap    = "{\"type\":\"Wrap\",\"data\":1,\"data\":2}"
+          intOpts    = defaultOptions
+                         { constructorTagModifier = drop 5
+                         , fieldLabelModifier     = stripPrefixLower 5
+                         , sumEncoding            = InternallyTagged "type" "data"
+                         , rejectDuplicateKeys    = True
+                         }
+      assertBool "TH tagged nullary dup rejected"
+        (case decode @ThEventInternal dupNullary of { Left (DuplicateKey "type" _) -> True; _ -> False })
+      assertBool "TH tagged contents dup rejected"
+        (case decode @ThEventInternal dupWrap of { Left (DuplicateKey "data" _) -> True; _ -> False })
+      assertBool "Generic tagged nullary dup rejected"
+        (case decodeStream dupNullary (genericDecodeJsonWith @ThEventInternal intOpts) of { Left (DuplicateKey "type" _) -> True; _ -> False })
+      assertBool "Generic tagged contents dup rejected"
+        (case decodeStream dupWrap (genericDecodeJsonWith @ThEventInternal intOpts) of { Left (DuplicateKey "data" _) -> True; _ -> False })
+
+      -- allNullaryToStringTag = False, unwrapUnaryRecords, newtype, empty, phantom, HKD
+      assertEqual "allNullaryToStringTag=False" "{\"kind\":\"ThEwA\"}" (encode ThEwA)
+      assertEqual "allNullaryToStringTag=False rt" (Right ThEwB) (decode @ThEnumWrapped (encode ThEwB))
+      assertEqual "unwrapUnaryRecords" "99" (encode (ThUnaryUnwrapped 99))
+      assertEqual "unwrapUnaryRecords rt" (Right (ThUnaryUnwrapped 99)) (decode @ThUnaryUnwrapped "99")
+      assertEqual "newtype rt" (Right (ThNewtype 7)) (decode @ThNewtype (encode (ThNewtype 7)))
+      assertBool  "empty data decode fails" (isLeft (decode @ThEmpty "null"))
+      -- Phantom `Void` requires NO FromJson/ToJson instance on `a`!
+      assertEqual "phantom rt" (Right (ThPhantom @Void 123)) (decode @(ThPhantom Void) (encode (ThPhantom @Void 123)))
+      -- HKD `f = Maybe` and `f = []`
+      assertEqual "HKD Maybe" (Right (ThHkd (Just (5 :: Int64)))) (decode (encode (ThHkd (Just (5 :: Int64)))))
+      assertEqual "HKD List"  (Right (ThHkd [1, 2 :: Int64]))      (decode (encode (ThHkd [1, 2 :: Int64])))
+
+  , testCase "camelToSnake handles acronyms, digits, and existing underscores cleanly" $ do
+      assertEqual "camel"       "retweet_count" (camelToSnake "retweetCount")
+      assertEqual "acronym mid" "user_http_url" (camelToSnake "userHTTPUrl")
+      assertEqual "acronym pre" "html_parser"   (camelToSnake "HTMLParser")
+      assertEqual "acronym end" "get_id"        (camelToSnake "getID")
+      assertEqual "all caps"    "id"            (camelToSnake "ID")
+      assertEqual "digit trans" "v2_api"        (camelToSnake "v2Api")
+      assertEqual "snake"       "already_snake" (camelToSnake "already_snake")
+      assertEqual "no dup _"    "user_id"       (camelToSnake "user_Id")
   ]
   where
     isLeft Left{}  = True

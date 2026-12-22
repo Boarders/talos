@@ -47,6 +47,9 @@ module Data.Talos.Decode
   , decodeStream
   , decodeStreamWith
   , decodeStreamWithMaxDepth
+  , decodeStreamPadded
+  , decodeStreamPaddedWithMaxDepth
+  , mkRawJson
     -- * Field-slot helpers (shared by Generic and TH derivers)
   , FieldSlot(..)
   , FromJsonField(..)
@@ -80,11 +83,13 @@ import Data.Talos.Internal.Scan
   , indexBuffer, indexBufferWith, newScanWorkspace
   )
 import Data.Talos.OnDemand
-  ( ArraySeq, Decoder, JsonType(..), RawKey, arrayElem, atField, decodeBool, decodeDouble
-  , decodeInt, decodeInt64, decodeInteger, decodeNull, decodeNullable
-  , decodeRawJson, decodeScientific, decodeText, decodeWord64, eqKey, eqKeyShort
-  , failDecoder, lookAhead, peekType, rawKeyOffset, rawKeyToText, runArraySeq, runDecoder
-  , runDecoderWithMaxDepth, skipValue, tryOrElse, withArrayFold, withObject, withObjectSingle
+  ( ArraySeq, Decoder, JsonType(..), RawKey, arrayElem, atField, currentOffset
+  , decodeBool, decodeDouble, decodeFloat32, decodeInt, decodeInt64, decodeInteger
+  , decodeNull, decodeNullable, decodeRawJson, decodeScientific, decodeText
+  , decodeWord64, eqKey, eqKeyShort, failDecoder, lookAhead, peekType
+  , rawKeyOffset, rawKeyToText, runArraySeq, runDecoder, runDecoderWithMaxDepth
+  , skipValue, tryOrElse, withArrayFold, withObject, withObjectSingle
+  , withObjectUnique
   )
 import Data.Talos.Options
   ( Options(..), RawJson(..), SumEncoding(..), TaggedMaybe(..), defaultOptions )
@@ -183,28 +188,44 @@ decodeSource pull = go []
 -- | One-shot pure decoding with an explicit maximum container nesting depth.
 {-# INLINE decodeWithMaxDepth #-}
 decodeWithMaxDepth :: FromJson a => Int -> BS.ByteString -> Either JsonError a
-decodeWithMaxDepth maxD bs = decodeStreamWithMaxDepth maxD (fromByteString bs) decodeJson
+decodeWithMaxDepth maxD bs = decodeStreamWithMaxDepth maxD bs decodeJson
 
 -- | One-shot pure decoding from an already-padded 'PaddedBuffer' (avoids input copy).
 {-# INLINE decodePadded #-}
 decodePadded :: FromJson a => PaddedBuffer -> Either JsonError a
-decodePadded pb = decodeStream pb decodeJson
+decodePadded pb = decodeStreamPadded pb decodeJson
 
--- | Run any custom streaming 'Decoder' on a 'PaddedBuffer' (pure one-shot).
+-- | Run any custom streaming 'Decoder' on a strict UTF-8 'BS.ByteString' (pure one-shot).
 {-# INLINE decodeStream #-}
-decodeStream :: PaddedBuffer -> Decoder a -> Either JsonError a
-decodeStream pb dec =
+decodeStream :: BS.ByteString -> Decoder a -> Either JsonError a
+decodeStream bs = decodeStreamPadded (fromByteString bs)
+
+-- | Run any custom streaming 'Decoder' on a strict UTF-8 'BS.ByteString' with
+-- an explicit maximum container nesting depth.
+{-# INLINE decodeStreamWithMaxDepth #-}
+decodeStreamWithMaxDepth :: Int -> BS.ByteString -> Decoder a -> Either JsonError a
+decodeStreamWithMaxDepth maxD bs = decodeStreamPaddedWithMaxDepth maxD (fromByteString bs)
+
+-- | Zero-copy pre-padded variant of 'decodeStream' operating on a 'PaddedBuffer'.
+{-# INLINE decodeStreamPadded #-}
+decodeStreamPadded :: PaddedBuffer -> Decoder a -> Either JsonError a
+decodeStreamPadded pb dec =
   case indexBuffer defaultBackend pb of
     Left e     -> Left (ScanFailure e)
     Right idxs -> runDecoder pb idxs dec
 
--- | Run any custom streaming 'Decoder' with an explicit maximum container depth.
-{-# INLINE decodeStreamWithMaxDepth #-}
-decodeStreamWithMaxDepth :: Int -> PaddedBuffer -> Decoder a -> Either JsonError a
-decodeStreamWithMaxDepth maxD pb dec =
+-- | Zero-copy pre-padded variant of 'decodeStreamWithMaxDepth'.
+{-# INLINE decodeStreamPaddedWithMaxDepth #-}
+decodeStreamPaddedWithMaxDepth :: Int -> PaddedBuffer -> Decoder a -> Either JsonError a
+decodeStreamPaddedWithMaxDepth maxD pb dec =
   case indexBuffer defaultBackend pb of
     Left e     -> Left (ScanFailure e)
     Right idxs -> runDecoderWithMaxDepth maxD pb idxs dec
+
+-- | Validate that a strict 'BS.ByteString' is a single valid RFC 8259 UTF-8
+-- JSON value and wrap it as 'RawJson'.
+mkRawJson :: BS.ByteString -> Either JsonError RawJson
+mkRawJson bs = decodeStream bs decodeRawJson
 
 -- | Decode a 'FromJson' value reusing the structural scan scratch workspace inside 'Parser'.
 {-# INLINE decodeWith #-}
@@ -356,9 +377,13 @@ instance FromJsonKey Time.Day where
     Nothing -> Left (CustomError ("Invalid ISO-8601 Day key: " <> t))
 
 instance FromJsonKey Time.UTCTime where
-  fromJsonKey t = case ISO8601.iso8601ParseM (T.unpack t) of
-    Just d  -> Right d
-    Nothing -> Left (CustomError ("Invalid ISO-8601 UTCTime key: " <> t))
+  fromJsonKey t =
+    let s = T.unpack t
+    in case ISO8601.iso8601ParseM s of
+         Just d  -> Right d
+         Nothing -> case ISO8601.iso8601ParseM s of
+           Just zt -> Right (Time.zonedTimeToUTC zt)
+           Nothing -> Left (CustomError ("Invalid ISO-8601 UTCTime key: " <> t))
 
 --------------------------------------------------------------------------------
 -- Standard FromJson instances
@@ -372,19 +397,21 @@ instance (Generic a, GFromJson (Rep a)) => FromJson (Generically a) where
 {-# INLINE decodeBoundedInt #-}
 decodeBoundedInt :: forall a. (Integral a, Bounded a) => Decoder a
 decodeBoundedInt = do
+  off <- currentOffset
   n <- decodeInt64
   if n >= fromIntegral (minBound :: a) && n <= fromIntegral (maxBound :: a)
     then pure (fromIntegral n)
-    else failDecoder (CustomError "Integer value out of bounds")
+    else failDecoder (InvalidNumber off)
 
 -- | Decode a bounded unsigned integer from a 'Word64' with strict range checking.
 {-# INLINE decodeBoundedWord #-}
 decodeBoundedWord :: forall a. (Integral a, Bounded a) => Decoder a
 decodeBoundedWord = do
+  off <- currentOffset
   w <- decodeWord64
   if w <= fromIntegral (maxBound :: a)
     then pure (fromIntegral w)
-    else failDecoder (CustomError "Unsigned integer value out of bounds")
+    else failDecoder (InvalidNumber off)
 
 instance FromJson Void where
   decodeJson = failDecoder (CustomError "Cannot decode Void")
@@ -463,12 +490,7 @@ instance FromJson Double where
 
 instance FromJson Float where
   {-# INLINE decodeJson #-}
-  decodeJson = do
-    d <- decodeDouble
-    let !f = realToFrac d :: Float
-    if isInfinite f || isNaN f
-      then failDecoder (CustomError "Float value out of finite binary32 range")
-      else pure f
+  decodeJson = decodeFloat32
 
 instance FromJson Sci.Scientific where
   {-# INLINE decodeJson #-}
@@ -1052,15 +1074,13 @@ decodeSumStrategy opts = case sumEncoding opts of
       _ -> failDecoder (CustomError "Expected string or single-key object for ExternallyTagged sum")
 
   InternallyTagged tagField contentsField -> do
-    let !tagBs = TE.encodeUtf8 tagField
-    tag <- lookAhead (atField tagBs decodeText)
+    tag <- lookAhead (atField tagField decodeText)
     case gDecodeInternalByTag @f opts tagField contentsField tag of
       Just dec -> dec
       Nothing  -> failDecoder (CustomError ("Unknown constructor tag: " <> tag))
 
   AdjacentlyTagged tagField contentsField -> do
-    let !tagBs = TE.encodeUtf8 tagField
-    tag <- lookAhead (atField tagBs decodeText)
+    tag <- lookAhead (atField tagField decodeText)
     case gDecodeAdjacentByTag @f opts tagField contentsField tag of
       Just dec -> dec
       Nothing  -> failDecoder (CustomError ("Unknown constructor tag: " <> tag))
@@ -1167,39 +1187,63 @@ class GFromCon k f => GFromTaggedCon (k :: ConKind) (f :: Type -> Type) where
 -- Helper: consume an object containing only the tag field (and optionally unknown fields if allowed)
 {-# INLINE consumeTagOnlyObject #-}
 consumeTagOnlyObject :: Options -> T.Text -> Decoder ()
-consumeTagOnlyObject opts tagField =
-  let !tagBs = TE.encodeUtf8 tagField
-  in withObject ()
-       (\k () ->
-         if eqKey tagBs k
-           then skipValue
-           else if rejectUnknownFields opts
-             then case rawKeyToText k of
-               Left err -> failDecoder err
-               Right kt -> failDecoder (UnknownField kt)
-             else skipValue)
-       Right
+consumeTagOnlyObject opts tagField
+  | rejectDuplicateKeys opts =
+      withObjectUnique ()
+        (\kt () ->
+          if kt == tagField
+            then skipValue
+            else if rejectUnknownFields opts
+              then failDecoder (UnknownField kt)
+              else skipValue)
+        Right
+  | otherwise =
+      let !tagBs = TE.encodeUtf8 tagField
+      in withObject ()
+           (\k () ->
+             if eqKey tagBs k
+               then skipValue
+               else if rejectUnknownFields opts
+                 then case rawKeyToText k of
+                   Left err -> failDecoder err
+                   Right kt -> failDecoder (UnknownField kt)
+                 else skipValue)
+           Right
 
 -- Helper: decode a tagged object's contents field (skipping the tag field cleanly)
 {-# INLINE decodeTaggedContents #-}
 decodeTaggedContents :: Options -> T.Text -> T.Text -> Decoder a -> Decoder a
-decodeTaggedContents opts tagField contentsField valDec =
-  let !tagBs = TE.encodeUtf8 tagField
-      !conBs = TE.encodeUtf8 contentsField
-  in withObject Nothing
-       (\k acc ->
-         if eqKey conBs k
-           then Just <$> valDec
-           else if eqKey tagBs k
-             then skipValue >> pure acc
-             else if rejectUnknownFields opts
-               then case rawKeyToText k of
-                 Left err -> failDecoder err
-                 Right kt -> failDecoder (UnknownField kt)
-               else skipValue >> pure acc)
-       (\case
-         Just a  -> Right a
-         Nothing -> Left (MissingField contentsField))
+decodeTaggedContents opts tagField contentsField valDec
+  | rejectDuplicateKeys opts =
+      withObjectUnique Nothing
+        (\kt acc ->
+          if kt == contentsField
+            then Just <$> valDec
+            else if kt == tagField
+              then skipValue >> pure acc
+              else if rejectUnknownFields opts
+                then failDecoder (UnknownField kt)
+                else skipValue >> pure acc)
+        (\case
+          Just a  -> Right a
+          Nothing -> Left (MissingField contentsField))
+  | otherwise =
+      let !tagBs = TE.encodeUtf8 tagField
+          !conBs = TE.encodeUtf8 contentsField
+      in withObject Nothing
+           (\k acc ->
+             if eqKey conBs k
+               then Just <$> valDec
+               else if eqKey tagBs k
+                 then skipValue >> pure acc
+                 else if rejectUnknownFields opts
+                   then case rawKeyToText k of
+                     Left err -> failDecoder err
+                     Right kt -> failDecoder (UnknownField kt)
+                   else skipValue >> pure acc)
+           (\case
+             Just a  -> Right a
+             Nothing -> Left (MissingField contentsField))
 
 instance GFromTaggedCon 'KNullary U1 where
   {-# INLINE gConNullary #-}

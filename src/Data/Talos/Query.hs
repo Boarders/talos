@@ -47,6 +47,10 @@
 --        \<*\> field "retweet_count"
 --        \<*\> field "text"
 --    @
+--
+-- === Sample JSON used in examples below
+--
+-- >>> let house = "{\"address\":\"Ash Tree Lane\",\"hallway\":{\"minutes\":5.5,\"corridors\":[\"north\",\"spiral\",\"minotaur\"],\"author\":{\"name\":\"Zampano\"}},\"notes\":[\"echo\",\"blue\"]}" :: BS.ByteString
 module Data.Talos.Query
   ( -- * Type-level zero-overhead path projections
     At(..)
@@ -82,19 +86,33 @@ import Data.Talos.Decode (FromJson(..))
 import Data.Talos.Encode (ToJson(..), fieldPairEncoding, char7Encoding)
 import Data.Talos.Error (JsonError(..))
 import Data.Talos.OnDemand
-  ( Decoder, JsonType(..), RawKey, atFieldOptShort, atFieldShort, atIndex, decodeNullable
-  , eqKeyShort, lookAhead, peekType, skipValue, withObjectFields, withObjectScoped
+  ( Decoder(..), JsonType(..), RawKey(..), atFieldOptShort, atFieldShort, atIndex
+  , decodeNull, decodeNullable, eqKeyShort, failDecoder, peekType, skipValue
+  , withObjectScoped
   )
+import Data.Talos.Internal.String (decodeStringAt#, scanStringEnd#)
+import Data.Talos.Error (PathSegment(..), prependPath)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.Exts
-  ( Any, Int(..), Int#, RealWorld, SmallArray#, SmallMutableArray#, State#
-  , indexSmallArray#, isTrue#, newSmallArray#, reallyUnsafePtrEquality#, runRW#
-  , unsafeFreezeSmallArray#, writeSmallArray#, (+#)
+  ( Any, ByteArray#, Int(..), Int#, RealWorld, SmallArray#, SmallMutableArray#
+  , State#, indexSmallArray#, indexWord32Array#, indexWord8Array#, isTrue#
+  , newSmallArray#, reallyUnsafePtrEquality#, unsafeFreezeSmallArray#
+  , word2Int#, word32ToWord#, word8ToWord#, writeSmallArray#, (+#), (-#)
+  , (<=#), (==#), (/=#), (>=#)
   )
 import GHC.Generics (Generic)
 import GHC.TypeLits (KnownNat, KnownSymbol, Nat, Symbol, natVal, symbolVal)
 import Unsafe.Coerce (unsafeCoerce)
+
+-- $setup
+-- >>> :set -XDataKinds -XOverloadedStrings -XTypeApplications
+-- >>> import qualified Data.ByteString as BS
+-- >>> import Data.Talos.Decode (decode, decodeStream)
+-- >>> import Data.Talos.Fold (foldArray, lengthF)
+-- >>> import Data.Talos.OnDemand (decodeText)
+-- >>> import Data.Talos.Query
+-- >>> import Data.Text (Text)
 
 --------------------------------------------------------------------------------
 -- 1. Type-level zero-overhead path projections (At, AtOpt, AtPath, AtIndex)
@@ -106,6 +124,9 @@ import Unsafe.Coerce (unsafeCoerce)
 -- Inside a @Generically@ record, a field @user :: !(At "screen_name" Text)@
 -- matches JSON key @"user"@, descends into it, extracts @"screen_name"@, and
 -- skips every other field in @"user"@.
+--
+-- >>> decode @(At "address" Text) "{\"address\":\"Ash Tree Lane\"}"
+-- Right (At {unAt = "Ash Tree Lane"})
 newtype At (key :: Symbol) a = At { unAt :: a }
   deriving stock (Show, Eq, Ord, Functor, Generic)
 
@@ -123,6 +144,9 @@ instance (KnownSymbol key, ToJson a) => ToJson (At key a) where
 
 -- | Extract an optional nested JSON object field named @key@: yields
 -- @AtOpt Nothing@ if @key@ is absent or @null@ inside the object.
+--
+-- >>> decode @(AtOpt "minotaur" Text) "{\"address\":\"Ash Tree Lane\"}"
+-- Right (AtOpt {unAtOpt = Nothing})
 newtype AtOpt (key :: Symbol) a = AtOpt { unAtOpt :: Maybe a }
   deriving stock (Show, Eq, Ord, Functor, Generic)
 
@@ -148,6 +172,9 @@ instance (KnownSymbol k, FromJsonPath ks) => FromJsonPath (k ': ks) where
 
 -- | Extract a value from an arbitrary compile-time nested object key path, e.g.
 -- @AtPath '["user", "profile", "screen_name"] Text@.
+--
+-- >>> decode @(AtPath '["hallway", "author", "name"] Text) house
+-- Right (AtPath {unAtPath = "Zampano"})
 newtype AtPath (path :: [Symbol]) a = AtPath { unAtPath :: a }
   deriving stock (Show, Eq, Ord, Functor, Generic)
 
@@ -157,6 +184,9 @@ instance (FromJsonPath path, FromJson a) => FromJson (AtPath path a) where
 
 -- | Extract a single element at compile-time array index @idx@, skipping all
 -- other array elements without decoding them.
+--
+-- >>> decode @(AtIndex 1 Text) "[\"yoneda\",\"kan\",\"adjunction\"]"
+-- Right (AtIndex {unAtIndex = "kan"})
 newtype AtIndex (idx :: Nat) a = AtIndex { unAtIndex :: a }
   deriving stock (Show, Eq, Ord, Functor, Generic)
 
@@ -215,36 +245,57 @@ instance Applicative ObjectQuery where
           (# | a #) -> (# | f a #)
 
 -- | Extract a required field using its 'FromJson' instance.
+--
+-- >>> decodeStream house (runObjectQuery (field @Text "address"))
+-- Right "Ash Tree Lane"
 {-# INLINE field #-}
 field :: FromJson a => T.Text -> ObjectQuery a
 field k = fieldWith k decodeJson
 
 -- | Extract an optional field (absent or @null@ -> 'Nothing') using 'FromJson'.
+--
+-- >>> decodeStream house (runObjectQuery (fieldOpt @Int "pages"))
+-- Right Nothing
 {-# INLINE fieldOpt #-}
 fieldOpt :: FromJson a => T.Text -> ObjectQuery (Maybe a)
 fieldOpt k = fieldOptWith k decodeJson
 
 -- | Extract an optional field with a default value when absent or @null@.
+--
+-- >>> decodeStream house (runObjectQuery (fieldDefault @Text "edition" "second"))
+-- Right "second"
 {-# INLINE fieldDefault #-}
 fieldDefault :: FromJson a => T.Text -> a -> ObjectQuery a
 fieldDefault k def = fieldDefaultWith k def decodeJson
 
 -- | Extract a required field at a nested key path (e.g. @["user", "screen_name"]@).
+--
+-- >>> decodeStream house (runObjectQuery (fieldPath @Double ["hallway", "minutes"]))
+-- Right 5.5
 {-# INLINE fieldPath #-}
 fieldPath :: FromJson a => [T.Text] -> ObjectQuery a
 fieldPath ks = fieldPathWith ks decodeJson
 
 -- | Extract an optional field at a nested key path.
+--
+-- >>> decodeStream house (runObjectQuery (fieldOptPath @Text ["hallway", "exit"]))
+-- Right Nothing
 {-# INLINE fieldOptPath #-}
 fieldOptPath :: FromJson a => [T.Text] -> ObjectQuery (Maybe a)
 fieldOptPath ks = fieldOptPathWith ks decodeJson
 
 -- | Extract a nested field with a fallback default when absent or @null@.
+--
+-- >>> decodeStream house (runObjectQuery (fieldDefaultPath @Double ["hallway", "width"] 0.25))
+-- Right 0.25
 {-# INLINE fieldDefaultPath #-}
 fieldDefaultPath :: FromJson a => [T.Text] -> a -> ObjectQuery a
 fieldDefaultPath ks def = fieldDefaultPathWith ks def decodeJson
 
 -- | Extract a required field using a custom 'Decoder'.
+--
+-- >>> decodeStream house (runObjectQuery (fieldWith "notes" (foldArray decodeText lengthF)))
+-- Right 2
 {-# INLINE fieldWith #-}
 fieldWith :: T.Text -> Decoder a -> ObjectQuery a
 fieldWith k = fieldPathWith [k]
@@ -260,6 +311,9 @@ fieldDefaultWith :: T.Text -> a -> Decoder a -> ObjectQuery a
 fieldDefaultWith k def = fieldDefaultPathWith [k] def
 
 -- | Extract a required field at a nested key path using a custom 'Decoder'.
+--
+-- >>> decodeStream house (runObjectQuery (fieldPathWith ["hallway", "corridors"] (foldArray decodeText lengthF)))
+-- Right 3
 {-# INLINE fieldPathWith #-}
 fieldPathWith :: [T.Text] -> Decoder a -> ObjectQuery a
 fieldPathWith ks dec =
@@ -303,6 +357,9 @@ fieldDefaultPathWith ks def dec =
 -- | Scope an entire sub-'ObjectQuery' inside a nested JSON object field.
 -- Multiple 'nested' calls targeting the same key are automatically merged into
 -- a single streaming pass over that nested object.
+--
+-- >>> decodeStream house (runObjectQuery (nested "hallway" ((,) <$> field @Double "minutes" <*> fieldPath @Text ["author", "name"])))
+-- Right (5.5,"Zampano")
 {-# INLINE nested #-}
 nested :: T.Text -> ObjectQuery a -> ObjectQuery a
 nested k (ObjectQuery n specsD readFn) =
@@ -379,6 +436,15 @@ compileTrie = annotateSlots . foldl' insertSlot TrieNil . zip [0..]
     mergeNested :: QueryAction -> [T.Text] -> Bool -> Int# -> Decoder Any -> QueryAction
     mergeNested (QSubObject allOpt _ sub) ks opt slotIdx# dec =
       QSubObject (allOpt && opt) [] (insertPath ks opt slotIdx# dec sub)
+    mergeNested (QMulti acts) ks opt slotIdx# dec =
+      case goActs acts of
+        Just acts' -> QMulti acts'
+        Nothing    -> QMulti (acts ++ [QSubObject opt [] (insertPath ks opt slotIdx# dec TrieNil)])
+      where
+        goActs [] = Nothing
+        goActs (QSubObject allOpt _ sub : rest) =
+          Just (QSubObject (allOpt && opt) [] (insertPath ks opt slotIdx# dec sub) : rest)
+        goActs (a : rest) = (a :) <$> goActs rest
     mergeNested other ks opt slotIdx# dec =
       mergeAction other (QSubObject opt [] (insertPath ks opt slotIdx# dec TrieNil))
 
@@ -389,9 +455,27 @@ compileTrie = annotateSlots . foldl' insertSlot TrieNil . zip [0..]
     mergeAction a           b           = QMulti [a, b]
 
 -- | Scoped per-object mutable slot buffer. Allocated fresh on entry to
--- 'runObjectQuery', mutated in-place as matched fields stream past (zero
--- copying, zero @FieldPresent@ boxing), and frozen in-place when @}@ closes.
+-- 'runObjectQuery', mutated in-place along a single linear @State# RealWorld@
+-- token, and frozen in-place when @}@ closes.
 data SlotBuf = SlotBuf (SmallMutableArray# RealWorld Any)
+
+{-# INLINE qTokOff# #-}
+qTokOff# :: ByteArray# -> Int# -> Int#
+qTokOff# idxs i = word2Int# (word32ToWord# (indexWord32Array# idxs i))
+
+{-# INLINE qTokByte# #-}
+qTokByte# :: ByteArray# -> ByteArray# -> Int# -> Int#
+qTokByte# bs idxs i = word2Int# (word8ToWord# (indexWord8Array# bs (qTokOff# idxs i)))
+
+{-# NOINLINE qPrependKey #-}
+qPrependKey :: RawKey -> JsonError -> JsonError
+qPrependKey _  e@(MaxDepthExceeded _) = e
+qPrependKey _  e@(UnknownField _)     = e
+qPrependKey _  e@(DuplicateKey _ _)   = e
+qPrependKey (RawKey bs kOff _ _ _) e =
+  case decodeStringAt# bs kOff of
+    (# | k #) -> prependPath (PathKey k) e
+    (# _ | #) -> e
 
 -- | Compile an 'ObjectQuery' ONCE into a single-pass On-Demand 'Decoder'.
 --
@@ -399,60 +483,142 @@ data SlotBuf = SlotBuf (SmallMutableArray# RealWorld Any)
 -- bind @let dec = runObjectQuery myQuery@ outside the loop (or pass it
 -- directly as the argument to 'Data.Talos.Fold.foldArray') so the prefix trie
 -- is compiled once and reused across every object.
+--
+-- >>> decodeStream house (runObjectQuery ((,,) <$> field @Text "address" <*> fieldPath @Double ["hallway", "minutes"] <*> fieldPath @Text ["hallway", "author", "name"]))
+-- Right ("Ash Tree Lane",5.5,"Zampano")
 {-# INLINE runObjectQuery #-}
 runObjectQuery :: ObjectQuery a -> Decoder a
 runObjectQuery (ObjectQuery nSlots@(I# nSlots#) specsD readFn) =
-  let !trie = compileTrie (specsD [])
-  in if nSlots == 0
-       then withObjectScoped
-              (\s -> case newSmallArray# 0# missingSentinel s of
-                       (# s', marr# #) -> (# s', SlotBuf marr# #))
-              (\_ _ -> skipValue)
-              (\(SlotBuf marr#) ->
-                 runRW# (\s -> case unsafeFreezeSmallArray# marr# s of
-                                 (# _, arr# #) -> readFn 0# arr#))
-       else withObjectScoped
-              (\s -> case newSmallArray# nSlots# missingSentinel s of
-                       (# s', marr# #) -> (# s', SlotBuf marr# #))
-              (\rk (SlotBuf marr#) -> matchTrie rk trie marr#)
-              (\(SlotBuf marr#) ->
-                 runRW# (\s -> case unsafeFreezeSmallArray# marr# s of
-                                 (# _, arr# #) -> readFn 0# arr#))
+  let !specs = specsD []
+      !hasEmptyPath = any (\(SlotSpec ps _ _) -> null ps) specs
+      !trie = compileTrie specs
+  in if hasEmptyPath
+       then failDecoder (CustomError "Empty key path in ObjectQuery")
+       else if nSlots == 0
+         then withObjectScoped
+                (\s -> case newSmallArray# 0# missingSentinel s of
+                         (# s', marr# #) -> (# s', SlotBuf marr# #))
+                (\_ _ bs idxs n maxD remD i s ->
+                  case runDecoder# skipValue bs idxs n maxD remD i of
+                    (# e | #)           -> (# s, (# e | #) #)
+                    (# | (# i', () #) #) -> (# s, (# | i' #) #))
+                (\(SlotBuf marr#) s ->
+                  case unsafeFreezeSmallArray# marr# s of
+                    (# s', arr# #) -> (# s', readFn 0# arr# #))
+         else withObjectScoped
+                (\s -> case newSmallArray# nSlots# missingSentinel s of
+                         (# s', marr# #) -> (# s', SlotBuf marr# #))
+                (\rk (SlotBuf marr#) bs idxs n maxD remD i s ->
+                  matchTrie rk trie marr# bs idxs n maxD remD i s)
+                (\(SlotBuf marr#) s ->
+                  case unsafeFreezeSmallArray# marr# s of
+                    (# s', arr# #) -> (# s', readFn 0# arr# #))
   where
-    matchTrie :: RawKey -> QueryTrie -> SmallMutableArray# RealWorld Any -> Decoder ()
-    matchTrie !_  TrieNil _ = skipValue
-    matchTrie !rk (TrieCons k act rest) marr#
-      | eqKeyShort k rk = runAction act marr#
-      | otherwise       = matchTrie rk rest marr#
+    matchTrie
+      :: RawKey -> QueryTrie -> SmallMutableArray# RealWorld Any
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> State# RealWorld
+      -> (# State# RealWorld, (# JsonError | Int# #) #)
+    matchTrie !_  TrieNil _ bs idxs n maxD remD i s =
+      case runDecoder# skipValue bs idxs n maxD remD i of
+        (# e | #)            -> (# s, (# e | #) #)
+        (# | (# i', () #) #) -> (# s, (# | i' #) #)
+    matchTrie !rk (TrieCons k act rest) marr# bs idxs n maxD remD i s
+      | eqKeyShort k rk = runAction act marr# bs idxs n maxD remD i s
+      | otherwise       = matchTrie rk rest marr# bs idxs n maxD remD i s
 
-    walkSubObject :: QueryTrie -> SmallMutableArray# RealWorld Any -> Decoder ()
-    walkSubObject !subTrie marr# =
-      withObjectFields () (\rk () -> matchTrie rk subTrie marr#)
+    walkSubObject
+      :: QueryTrie -> SmallMutableArray# RealWorld Any
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> State# RealWorld
+      -> (# State# RealWorld, (# JsonError | Int# #) #)
+    walkSubObject !subTrie marr# bs idxs n maxD remD i0 s0 =
+      if isTrue# (i0 >=# n)
+        then (# s0, (# UnexpectedEOF | #) #)
+        else
+          let !b0 = qTokByte# bs idxs i0
+          in if isTrue# (b0 /=# 0x7B#) -- '{'
+               then (# s0, (# ExpectedChar '{' (I# (qTokOff# idxs i0)) | #) #)
+               else if isTrue# (remD <=# 0#)
+                 then (# s0, (# MaxDepthExceeded (I# maxD) | #) #)
+                 else
+                   let !i1    = i0 +# 1#
+                       !remD' = remD -# 1#
+                   in if isTrue# (i1 >=# n)
+                        then (# s0, (# UnexpectedEOF | #) #)
+                        else if isTrue# (qTokByte# bs idxs i1 ==# 0x7D#) -- '}'
+                          then (# s0, (# | i1 +# 1# #) #)
+                          else goSub i1 remD' s0
+      where
+        goSub i remD' s =
+          if isTrue# (i +# 1# >=# n)
+            then (# s, (# UnexpectedEOF | #) #)
+            else
+              let !kOff = qTokOff# idxs i
+                  !kb   = word2Int# (word8ToWord# (indexWord8Array# bs kOff))
+              in if isTrue# (kb /=# 0x22#) -- '"'
+                   then (# s, (# ExpectedChar '"' (I# kOff) | #) #)
+                   else
+                     let !kStart = kOff +# 1#
+                         !(# kEnd, kHasEsc #) = scanStringEnd# bs kStart
+                         !kLen = kEnd -# kStart
+                         !colonIdx = i +# 1#
+                     in if isTrue# (kHasEsc /=# 0#)
+                          then case decodeStringAt# bs kOff of
+                                 (# e | #) -> (# s, (# e | #) #)
+                                 (# | _ #) -> contSub kOff kStart kLen kHasEsc colonIdx remD' s
+                          else contSub kOff kStart kLen kHasEsc colonIdx remD' s
 
-    resetSlots :: [Int] -> SmallMutableArray# RealWorld Any -> ()
-    resetSlots [] _ = ()
-    resetSlots (I# idx# : rs) marr# =
-      case runRW# (\s -> case writeSmallArray# marr# idx# missingSentinel s of _ -> ()) of
-        () -> resetSlots rs marr#
+        {-# INLINE contSub #-}
+        contSub kOff kStart kLen kHasEsc colonIdx remD' s =
+          if isTrue# (qTokByte# bs idxs colonIdx /=# 0x3A#) -- ':'
+            then (# s, (# ExpectedChar ':' (I# (qTokOff# idxs colonIdx)) | #) #)
+            else
+              let !rawKey = RawKey bs kOff kStart kLen kHasEsc
+              in case matchTrie rawKey subTrie marr# bs idxs n maxD remD' (colonIdx +# 1#) s of
+                   (# s', (# e | #) #) -> (# s', (# qPrependKey rawKey e | #) #)
+                   (# s', (# | iNext #) #) ->
+                     if isTrue# (iNext >=# n)
+                       then (# s', (# UnexpectedEOF | #) #)
+                       else case qTokByte# bs idxs iNext of
+                         0x2C# -> goSub (iNext +# 1#) remD' s' -- ','
+                         0x7D# -> (# s', (# | iNext +# 1# #) #) -- '}'
+                         _     -> (# s', (# ExpectedChar '}' (I# (qTokOff# idxs iNext)) | #) #)
 
-    runAction :: QueryAction -> SmallMutableArray# RealWorld Any -> Decoder ()
-    runAction (QLeafOne slotIdx# dec) marr# =
-      dec >>= \ !v ->
-        case runRW# (\s -> case writeSmallArray# marr# slotIdx# v s of _ -> ()) of
-          () -> pure ()
-    runAction (QSubObject allOpt childSlots subTrie) marr#
-      | allOpt =
-          case resetSlots childSlots marr# of
-            () -> do
-              ty <- peekType
-              case ty of
-                JNull -> skipValue
-                _     -> walkSubObject subTrie marr#
-      | otherwise =
-          case resetSlots childSlots marr# of
-            () -> walkSubObject subTrie marr#
-    runAction (QMulti [])     _     = skipValue
-    runAction (QMulti [a])    marr# = runAction a marr#
-    runAction (QMulti (a:as)) marr# = do
-      lookAhead (runAction a marr#)
-      runAction (QMulti as) marr#
+    resetSlots :: [Int] -> SmallMutableArray# RealWorld Any -> State# RealWorld -> State# RealWorld
+    resetSlots [] _ s = s
+    resetSlots (I# idx# : rs) marr# s =
+      let !s' = writeSmallArray# marr# idx# missingSentinel s
+      in resetSlots rs marr# s'
+
+    runAction
+      :: QueryAction -> SmallMutableArray# RealWorld Any
+      -> ByteArray# -> ByteArray# -> Int# -> Int# -> Int# -> Int# -> State# RealWorld
+      -> (# State# RealWorld, (# JsonError | Int# #) #)
+    runAction (QLeafOne slotIdx# dec) marr# bs idxs n maxD remD i s =
+      case runDecoder# dec bs idxs n maxD remD i of
+        (# e | #)          -> (# s, (# e | #) #)
+        (# | (# i', !v #) #) ->
+          let !s' = writeSmallArray# marr# slotIdx# v s
+          in (# s', (# | i' #) #)
+    runAction (QSubObject allOpt childSlots subTrie) marr# bs idxs n maxD remD i s0 =
+      let !s1 = resetSlots childSlots marr# s0
+      in if allOpt
+           then case runDecoder# peekType bs idxs n maxD remD i of
+                  (# e | #) -> (# s1, (# e | #) #)
+                  (# | (# _, JNull #) #) ->
+                    -- Must validate exact "null" literal (reject "nope", "not_null", etc.)
+                    case runDecoder# decodeNull bs idxs n maxD remD i of
+                      (# e | #)            -> (# s1, (# e | #) #)
+                      (# | (# i', () #) #) -> (# s1, (# | i' #) #)
+                  (# | (# _, _ #) #) ->
+                    walkSubObject subTrie marr# bs idxs n maxD remD i s1
+           else walkSubObject subTrie marr# bs idxs n maxD remD i s1
+    runAction (QMulti []) _ bs idxs n maxD remD i s =
+      case runDecoder# skipValue bs idxs n maxD remD i of
+        (# e | #)            -> (# s, (# e | #) #)
+        (# | (# i', () #) #) -> (# s, (# | i' #) #)
+    runAction (QMulti [a]) marr# bs idxs n maxD remD i s =
+      runAction a marr# bs idxs n maxD remD i s
+    runAction (QMulti (a:as)) marr# bs idxs n maxD remD i s =
+      case runAction a marr# bs idxs n maxD remD i s of
+        (# s', (# e | #) #) -> (# s', (# e | #) #)
+        (# s', (# | _ #) #) -> runAction (QMulti as) marr# bs idxs n maxD remD i s'

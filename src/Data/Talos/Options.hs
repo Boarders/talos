@@ -21,8 +21,9 @@ module Data.Talos.Options
   , RawJson(..)
   ) where
 
+import Control.DeepSeq (NFData)
 import qualified Data.ByteString as BS
-import Data.Char (isUpper, toLower)
+import Data.Char (isLower, isUpper, toLower)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
 
@@ -65,7 +66,9 @@ data SumEncoding
   | Untagged
     -- ^ No tag wrapper; decodes by trying constructors in declaration order
     -- using zero-allocation cursor rewind.
-  deriving (Show, Eq, Generic)
+  deriving (Show, Eq, Ord, Generic)
+
+instance NFData SumEncoding
 
 -- | Configuration shared by 'Data.Talos.Decode.genericDecodeJsonWith',
 -- 'Data.Talos.Encode.genericToEncodingWith', and the Template Haskell
@@ -112,14 +115,24 @@ defaultOptions = Options
   , sumEncoding            = ExternallyTagged
   }
 
--- | Convert a camelCase identifier (e.g. @"retweetCount"@) to snake_case (@"retweet_count"@).
+-- | Convert a camelCase identifier (e.g. @"retweetCount"@, @"userHTTPUrl"@,
+-- @"HTMLParser"@) to snake_case (@"retweet_count"@, @"user_http_url"@,
+-- @"html_parser"@).
 camelToSnake :: String -> String
-camelToSnake = go False
+camelToSnake = go Nothing
   where
     go _ [] = []
-    go prevLower (c:cs)
-      | isUpper c && prevLower = '_' : toLower c : go False cs
-      | otherwise              = toLower c : go (not (isUpper c) && c /= '_') cs
+    go mPrev (c:cs)
+      | isUpper c && needsSep mPrev cs = '_' : toLower c : go (Just c) cs
+      | otherwise                      = toLower c : go (Just c) cs
+
+    needsSep Nothing _ = False
+    needsSep (Just p) rest
+      | p == '_'        = False
+      | not (isUpper p) = True
+      | otherwise       = case rest of
+          (n:_) -> isLower n
+          []    -> False
 
 -- | Strip @n@ prefix characters and lowercase the first remaining character
 -- (e.g. @stripPrefixLower 2 "cpEventId" == "eventId"@).
@@ -137,7 +150,11 @@ stripPrefixLower n s = case drop n s of
 newtype TaggedMaybe a = TaggedMaybe { unTaggedMaybe :: Maybe a }
   deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
 
+instance NFData a => NFData (TaggedMaybe a)
+
 -- | Raw, already-encoded valid UTF-8 JSON byte slice.
 -- Useful for zero-copy pass-through or deferred decoding of arbitrary JSON subtrees.
 newtype RawJson = RawJson { unRawJson :: BS.ByteString }
   deriving (Show, Eq, Ord, Generic)
+
+instance NFData RawJson
